@@ -11,9 +11,7 @@ export function useUser() {
 const NAV_ITEMS = [
   { href: "/dashboard", icon: "◉", label: "Locations" },
   { href: "/dashboard/health", icon: "▲", label: "Listing Health" },
-  { href: "/dashboard/pending-approval", icon: "⌛", label: "Pending Approval" },
   { href: "/dashboard/holiday-import", icon: "📅", label: "Holiday Import" },
-  { href: "/dashboard/gbp-holiday-import", icon: "🗓", label: "GBP Holiday Import" },
   { href: "/dashboard/listings-photos", icon: "🖼", label: "Listing Photos" },
   { href: "/dashboard/gbp-posts", icon: "✦", label: "GBP Posts" },
   { href: "/dashboard/activity", icon: "◷", label: "Activity Log" },
@@ -21,24 +19,21 @@ const NAV_ITEMS = [
 ];
 
 const ADMIN_NAV = [
-  { href: "/dashboard/reviews", icon: "★", label: "Reviews (GBP)" },
-  { href: "/dashboard/map-markers", icon: "📍", label: "Map Markers" },
+  { href: "/dashboard/reviews", icon: "★", label: "Reviews" },
   { href: "/dashboard/admin", icon: "⚙", label: "User Management" },
   { href: "/dashboard/shops", icon: "#", label: "Shop Numbers" },
 ];
 
 /**
- * API-health badge. Post-migration, the app talks to one API (Semrush's
- * "rich" API, Apikey auth), so this reflects the live state of that API.
+ * Connection badge for Google Business Profile — the app's only data source.
  *
  * Visual states:
- *   - "API Live"    green   — most recent call succeeded
- *   - "API Error"   red     — most recent call failed
- *   - "Demo Mode"   yellow  — no SEMRUSH_API_KEY configured
- *   - "API ready"   blue    — key configured, no calls have flowed yet
- *   - "Checking…"   gray    — initial load
- *
- * Hovering shows the most recent error message (if any).
+ *   - "Google Live"       green   — most recent call succeeded
+ *   - "Google Error"      red     — most recent call failed
+ *   - "Not Connected"     yellow  — credentials set, no admin has signed in yet
+ *   - "Demo Mode"         yellow  — no GOOGLE_BP_CLIENT_ID configured
+ *   - "Google ready"      blue    — connected, no calls have flowed yet
+ *   - "Checking…"         gray    — initial load
  */
 function ApiHealthBadge({ health }) {
   if (!health) {
@@ -51,37 +46,29 @@ function ApiHealthBadge({ health }) {
     );
   }
 
-  const rich = health.richApi || {};
+  const gbp = health.gbp || {};
   let label, dot, bg, border, color, tooltip;
 
-  if (!rich.hasKey) {
+  if (gbp.state === "no_credentials") {
     label = "Demo Mode";
-    dot = "#fbbf24";
-    bg = "#2d1b00";
-    border = "#5c3a00";
-    color = "#fbbf24";
-    tooltip = "SEMRUSH_API_KEY not configured — using seed data";
-  } else if (rich.state === "failing") {
-    label = "API Error";
-    dot = "#f87171";
-    bg = "#2d0a0a";
-    border = "#5c1a1a";
-    color = "#f87171";
-    tooltip = rich.lastErrorMessage || "Last Semrush call failed";
-  } else if (rich.state === "healthy") {
-    label = "API Live";
-    dot = "#34d399";
-    bg = "#1a2e1a";
-    border = "#2d5a2d";
-    color = "#6ee7b7";
-    tooltip = "Semrush API responding";
+    dot = "#fbbf24"; bg = "#2d1b00"; border = "#5c3a00"; color = "#fbbf24";
+    tooltip = "GOOGLE_BP_CLIENT_ID / SECRET not configured — using seed data";
+  } else if (gbp.state === "not_connected") {
+    label = "Not Connected";
+    dot = "#fbbf24"; bg = "#2d1b00"; border = "#5c3a00"; color = "#fbbf24";
+    tooltip = "No Google account connected — an admin needs to click Connect Google on the Admin page";
+  } else if (gbp.state === "failing") {
+    label = "Google Error";
+    dot = "#f87171"; bg = "#2d0a0a"; border = "#5c1a1a"; color = "#f87171";
+    tooltip = gbp.lastErrorMessage || "Last Google Business Profile call failed";
+  } else if (gbp.state === "healthy") {
+    label = "Google Live";
+    dot = "#34d399"; bg = "#1a2e1a"; border = "#2d5a2d"; color = "#6ee7b7";
+    tooltip = "Google Business Profile API responding";
   } else {
-    label = "API ready";
-    dot = "#93c5fd";
-    bg = "#0c1a2e";
-    border = "#1e3a5f";
-    color = "#93c5fd";
-    tooltip = "API key configured — no calls have flowed yet from this worker";
+    label = "Google ready";
+    dot = "#93c5fd"; bg = "#0c1a2e"; border = "#1e3a5f"; color = "#93c5fd";
+    tooltip = "Connected — no calls have flowed yet from this worker";
   }
 
   return (
@@ -126,13 +113,12 @@ export default function DashboardLayout({ children }) {
         setLoading(false);
       });
 
-    // Check actual API health (not just whether credentials are configured).
-    // Polled once on mount; refreshing /dashboard re-runs this. The endpoint
-    // reports per-API health based on whether the most recent call succeeded.
-    fetch("/api/semrush/token")
+    // Live Google connection health. Polled once on mount; the endpoint
+    // pings Google so the badge reflects current truth, not cached state.
+    fetch("/api/gbp/status")
       .then((res) => res.json())
       .then((data) => setApiHealth(data))
-      .catch(() => setApiHealth({ oldApi: { state: "no_token" }, richApi: { state: "no_key" } }));
+      .catch(() => setApiHealth({ gbp: { state: "failing", lastErrorMessage: "Status check failed" } }));
   }, [router]);
 
   const handleLogout = async () => {
@@ -179,7 +165,7 @@ export default function DashboardLayout({ children }) {
                 Listing Manager
               </h1>
               <p className="text-xs mt-0.5" style={{ color: "#555" }}>
-                Driven Brands → Semrush API Bridge
+                Driven Brands → Google Business Profile
               </p>
             </div>
           </div>

@@ -9,7 +9,7 @@ import { parseHolidayCsv } from "@/lib/holiday-csv";
  * with a Google Business Profile mapping. Preview only; nothing is written.
  * The client pushes the returned `updates` in chunks via /api/gbp/holiday-push.
  *
- * Same CSV as the Semrush import (Franchise ID, Holiday, Holiday Open,
+ * CSV columns: Franchise ID, Holiday, Holiday Open,
  * Holiday Close [, Holiday 2, ...]). Additionally, Open or Close of
  * "REMOVE" takes that date off the profile.
  *

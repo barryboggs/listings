@@ -1,23 +1,20 @@
 # Listing Manager — Driven Brands
 
-A Next.js application that bridges your team and the Semrush Listing Management API. Multiple team members manage business listings across CARSTAR, Take 5 Oil Change, and Auto Glass Now through a single Semrush API credential — eliminating per-seat costs.
+A Next.js app for managing Google Business Profiles across Driven Brands' brands (CARSTAR, Take 5 Oil Change, Maaco, Meineke, Auto Glass Now, ABRA and more). One Google connection with Manager access serves the whole team; the app's own accounts, roles and brand scoping decide who can see and change what.
 
-## The Problem
+## What it does
 
-Semrush charges per user seat. When multiple team members need to manage listings across hundreds of locations, those seat costs add up fast.
+- **Locations** — every profile across every brand, searchable by shop number, with edit-in-place for name, address, phone, website + UTM parameters, regular hours, holiday hours, open/temporarily-closed status, description and categories.
+- **Bulk updates** — one change to hundreds of profiles at once (hours, phone, website, URL parameters, status, a holiday date, description, append categories), with per-profile outcomes.
+- **Holiday Import** — the brand teams' holiday CSV, merged into each profile's special hours; a date can also be removed.
+- **Listing Photos** — push one image to every profile in a brand.
+- **GBP Posts** — bulk announcements and offers, with automatic removal of expired offers.
+- **Reviews** — review sync, monthly theme report, quarterly CSV export.
+- **Listing Health** — profiles Google flags: pending edits, Google-suggested changes, duplicates, verification, missing hours.
+- **Shop Numbers** — map Driven Brands shop IDs to profiles (Google store code, URL, phone or address).
+- **Roles** — admin, manager, editor, viewer; editors are scoped to brands. Every change is logged with user attribution.
 
-## The Solution
-
-This app authenticates your team through its own auth system, then proxies all listing changes to Semrush through a single Bearer Token stored server-side. You get:
-
-- **Unlimited team members** — no additional Semrush seats needed
-- **Brand-level permissions** — editors only see their assigned brands
-- **Full audit trail** — every change logged with user attribution
-- **Bulk updates** — change hours/phone/status across hundreds of locations at once
-- **Role-based access** — admin, manager, editor, viewer
-- **Automatic fallback** — demo mode when no API token is configured
-
-## Quick Start
+## Quick start
 
 ```bash
 npm install
@@ -25,130 +22,41 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) — the app runs in demo mode by default.
+Open [http://localhost:3000](http://localhost:3000). Without Google credentials the app runs in demo mode with seed data.
 
-## Demo Accounts
+Demo accounts (demo mode / in-memory storage only):
 
-| Email | Password | Role | Access |
-|-------|----------|------|--------|
-| admin@drivenbrands.com | admin123 | Admin | All brands + user management |
-| barry@drivenbrands.com | demo123 | Manager | All brands |
-| maria@drivenbrands.com | demo123 | Editor | CARSTAR only |
-| james@drivenbrands.com | demo123 | Editor | Take 5 + Auto Glass Now |
+| Email | Password | Role |
+|-------|----------|------|
+| admin@drivenbrands.com | admin123 | Admin |
+| barry@drivenbrands.com | demo123 | Manager |
+| maria@drivenbrands.com | demo123 | Editor (CARSTAR) |
+| james@drivenbrands.com | demo123 | Editor (Take 5 + Auto Glass Now) |
 
-## Connecting the Semrush API
+## Connecting Google Business Profile
 
-### Step 1: Get a Bearer Token
+1. In Google Cloud Console, enable the My Business Account Management API, My Business Business Information API and Google My Business API, and request Business Profile API access for the project.
+2. Create an OAuth client (Web application) with redirect URI `https://<your-domain>/api/auth/google-bp/callback` (and the localhost equivalent).
+3. Set `GOOGLE_BP_CLIENT_ID` and `GOOGLE_BP_CLIENT_SECRET`, plus `POSTGRES_URL` so the token and the locations cache persist.
+4. Deploy, sign in as an admin, open **User Management → Connect Google** and sign in with a Google account that has Manager access to every Business Profile account.
+5. On the Locations page click **Refresh now** to build the cache (a cron repeats this every two hours), then import shop numbers and run **Sync GBP mappings** on the Admin page.
 
-Follow [Semrush's Listing Management API tutorial](https://developer.semrush.com/api/basics/api-tutorials/listing-management-api/) to complete the Device Authorization Grant flow:
+The header badge shows the connection state: Demo Mode, Not Connected, Google Live or Google Error.
 
-1. You'll need a Semrush account with the **Local Pro** or **Business** plan
-2. Complete the OAuth Device Authorization flow to get an access token
-3. Copy the Bearer Token
-
-### Step 2: Add to Environment
-
-Add to `.env.local` (local) or Vercel environment variables (production):
+## How it works
 
 ```
-SEMRUSH_BEARER_TOKEN=your_token_here
+Browser → JWT cookie → Next.js API routes → lib/google-bp.js → Google Business Profile APIs
+                                          ↘ Vercel Postgres (locations cache, shop numbers, audit tables)
 ```
 
-### Step 3: Restart
+Google lists locations per account, 100 per page, so the app keeps a cache (`lm_locations`) refreshed by cron and reads from it. Edits go straight to Google with an `updateMask`, then merge into the cache. Bulk work runs in batches of 50 with a 250 ms gap, stops at a 60 s budget per request and hands the remainder back to the browser to continue.
 
-Restart the dev server or redeploy on Vercel. The header badge will switch from "Demo Mode" (yellow) to "API Live" (green), and the locations page will pull real data.
-
-### How It Works
-
-```
-Browser → Your Auth (JWT) → Next.js API Routes → Bearer Token → Semrush API → 70+ Directories
-```
-
-All API routes live in `app/api/semrush/`. The Bearer Token is **only on the server** — never exposed to the browser. The routes:
-
-1. **Verify** the user's JWT cookie (are they logged in?)
-2. **Check permissions** (does their role allow this action? do they have access to this brand?)
-3. **Transform** data between your app's format and Semrush's format
-4. **Proxy** the request to Semrush with the Bearer Token attached
-5. **Log** the action for the activity trail
-
-If the token is missing or expired, everything falls back to demo mode automatically.
+See `CLAUDE.md` for the full architecture notes.
 
 ## Deploy to Vercel
 
-### Option 1: Git (Recommended)
-
-1. Push this repo to GitHub
-2. Go to [vercel.com/new](https://vercel.com/new) → import the repo
-3. Add environment variables:
-   - `JWT_SECRET` = any random 32+ character string
-   - `SEMRUSH_BEARER_TOKEN` = your token (optional — skip for demo mode)
-4. Deploy
-
-### Option 2: CLI
-
-```bash
-npm i -g vercel
-vercel
-```
-
-## Project Structure
-
-```
-├── app/
-│   ├── api/
-│   │   ├── auth/                    # Login, logout, session
-│   │   │   ├── login/route.js
-│   │   │   ├── logout/route.js
-│   │   │   └── me/route.js
-│   │   └── semrush/                 # API proxy layer (server-side only)
-│   │       ├── locations/route.js        GET  → fetch all locations
-│   │       ├── locations/[id]/route.js   PUT  → update single location
-│   │       ├── bulk-update/route.js      PUT  → bulk update locations
-│   │       └── token/route.js            GET  → check API connection status
-│   ├── dashboard/
-│   │   ├── page.js                  # Locations list (main view)
-│   │   ├── activity/page.js         # Activity log with filters
-│   │   ├── api-status/page.js       # API health + architecture + cost comparison
-│   │   ├── admin/page.js            # User management (admin only)
-│   │   └── layout.js                # Dashboard shell + sidebar + auth
-│   ├── login/page.js
-│   └── layout.js                    # Root layout
-├── components/
-│   ├── EditModal.js                 # Single location editor
-│   └── BulkModal.js                 # Bulk update modal
-├── lib/
-│   ├── auth.js                      # JWT + demo users
-│   ├── data.js                      # Seed data (brands, locations, activity, roles)
-│   └── semrush.js                   # Semrush API client (token mgmt, CRUD, transforms)
-└── middleware.js                     # Auth route protection
-```
-
-## Semrush API Endpoints Used
-
-| Method | Endpoint | Rate Limit | Purpose |
-|--------|----------|------------|---------|
-| GET | `/external/locations` | 10 req/sec | Retrieve all locations |
-| PUT | `/external/locations/{id}` | 5 req/sec | Update single location |
-| PUT | `/external/locations` | 5 req/sec | Bulk update locations |
-
-The Listing Management API **does not consume API units** — included with the Local Pro/Business plan.
-
-## Key Design Decisions
-
-**Auto-brand detection**: `lib/semrush.js` includes `detectBrand()` which assigns CARSTAR/Take 5/Auto Glass Now based on location name or website URL. Customize the matching rules in that function for your actual naming conventions.
-
-**Rate limiting**: Bulk updates self-throttle to ~4.5 req/sec (under Semrush's 5/sec PUT limit) with per-request error tracking. Failures don't stop the batch.
-
-**Graceful degradation**: If the Semrush API returns an error, the app falls back to demo data and shows a banner. The user sees something useful either way.
-
-**Server-side tokens only**: The Bearer Token lives in environment variables and `lib/semrush.js` in-memory cache. It's never serialized to the client.
-
-## Production Roadmap
-
-1. **Database** — Replace `lib/data.js` seed data with Postgres/MySQL (Vercel Postgres or PlanetScale)
-2. **Real auth** — Swap demo JWT for corporate SSO (Okta, Azure AD, Google Workspace)
-3. **Persistent tokens** — Move Semrush token storage from in-memory to Vercel KV or database
-4. **Activity persistence** — Log all API interactions to database, add export for C-suite reports
-5. **Sync job** — Cron that pulls location data from Semrush nightly to keep local DB current
-6. **Expand API fields** — Add support for categories, descriptions, photos as Semrush expands their API
+1. Import the repo; set the environment variables from `.env.example`.
+2. Add a Vercel Postgres store and link it.
+3. After the first deploy, sign in as an admin and open **API Status → Initialize / Migrate Database**.
+4. `vercel.json` schedules the locations refresh (every 2 hours) and the expired-offer cleanup (daily).

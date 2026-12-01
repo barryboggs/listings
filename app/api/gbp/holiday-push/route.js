@@ -25,7 +25,7 @@ const TIME_BUDGET_MS = 60_000;
 
 /**
  * POST - Apply one chunk of a holiday-hours import directly to Google
- * Business Profile (no Semrush involvement).
+ * Business Profile.
  *
  * Body: { batchId, updates: [{ shopId, holidayHours: [entry] }] }
  *   entry: { type: "CLOSED" | "RANGE" | "OPENED_ALL_DAY" | "REMOVE", day, times? }

@@ -52,7 +52,7 @@ export default function LoginPage() {
           </div>
           <h1 className="text-xl font-bold tracking-tight text-white">Listing Manager</h1>
           <p className="text-xs mt-1.5" style={{ color: "#666" }}>
-            Driven Brands — Semrush API Bridge
+            Driven Brands — Google Business Profile
           </p>
         </div>
 

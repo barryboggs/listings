@@ -6,7 +6,7 @@
       "schedule": "0 8 * * *"
     },
     {
-      "path": "/api/semrush/refresh-locations",
+      "path": "/api/locations/refresh",
       "schedule": "0 */2 * * *"
     }
   ]

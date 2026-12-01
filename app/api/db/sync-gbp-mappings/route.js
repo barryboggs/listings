@@ -13,8 +13,8 @@ import {
  *
  * Admin-only. Iterates every account the connected Google admin manages,
  * paginates through each account's locations, and matches shops in
- * lm_shop_numbers to GBP locations by URL → phone → address+city
- * (same heuristic order used everywhere else in this app).
+ * lm_shop_numbers to GBP locations by store code → URL → phone →
+ * address+city (same heuristic order used everywhere else in this app).
  *
  * Writes matches to lm_shop_numbers.gbp_account_id + gbp_location_id via
  * setGbpMappingByShopId. Idempotent — re-run any time; already-mapped
@@ -27,7 +27,7 @@ import {
  *   {
  *     accountCount, gbpLocationCount, shopCount,
  *     matched, updated, unmatched,
- *     strategies: { url, phone, address },
+ *     strategies: { storeCode, url, phone, address },
  *     perBrand: { [brand]: { total, matched } },
  *     unmatchedShops: [{ shopId, brand, city }],
  *     ambiguous  // count of shops that matched a key with multiple GBP hits
@@ -96,7 +96,7 @@ export async function POST(request) {
     while (pagesForAccount < 200) {
       let page;
       try {
-        page = await listLocations(accountName, { pageSize: 100, pageToken });
+        page = await listLocations(accountName, { pageSize: 100, pageToken, readMask: "name,title,storeCode,storefrontAddress,phoneNumbers,websiteUri" });
       } catch (e) {
         return NextResponse.json(
           { error: `listLocations failed on ${accountName}: ${e.message}`, partial: gbpLocations.length },
@@ -121,6 +121,7 @@ export async function POST(request) {
   // Build lookup indexes on the GBP location list. First-writer-wins per
   // key; conflicts get recorded in ambiguousKeys so the summary can flag
   // matches that could reasonably have gone either way.
+  const gbpByStoreCode = new Map();
   const gbpByUrl = new Map();
   const gbpByPhone = new Map();
   const gbpByAddrCity = new Map();
@@ -128,6 +129,11 @@ export async function POST(request) {
 
   for (const entry of gbpLocations) {
     const loc = entry.location;
+    const storeCode = String(loc.storeCode || "").trim().toLowerCase();
+    if (storeCode) {
+      if (gbpByStoreCode.has(storeCode)) ambiguousKeys.add(`store:${storeCode}`);
+      else gbpByStoreCode.set(storeCode, entry);
+    }
     const url = normalizeUrl(loc.websiteUri);
     const phone = normalizePhone(loc.phoneNumbers?.primaryPhone);
     const addrCity = addrCityKey(
@@ -151,7 +157,7 @@ export async function POST(request) {
 
   // Match every shop.
   const matches = [];
-  const strategies = { url: 0, phone: 0, address: 0 };
+  const strategies = { storeCode: 0, url: 0, phone: 0, address: 0 };
   const perBrand = {};
   const unmatchedShops = [];
   let ambiguous = 0;
@@ -167,8 +173,12 @@ export async function POST(request) {
 
     let hit = null;
     let by = null;
+    const storeKey = String(shop.shop_id || "").trim().toLowerCase();
 
-    if (url && gbpByUrl.has(url)) {
+    if (storeKey && gbpByStoreCode.has(storeKey)) {
+      hit = gbpByStoreCode.get(storeKey); by = "storeCode";
+      if (ambiguousKeys.has(`store:${storeKey}`)) ambiguous++;
+    } else if (url && gbpByUrl.has(url)) {
       hit = gbpByUrl.get(url); by = "url";
       if (ambiguousKeys.has(`url:${url}`)) ambiguous++;
     } else if (phone && gbpByPhone.has(phone)) {
@@ -211,7 +221,7 @@ export async function POST(request) {
     action: "Synced GBP mappings",
     location: "",
     brand: "system",
-    details: `${matches.length} matched of ${shops.length} shops (url:${strategies.url} phone:${strategies.phone} addr:${strategies.address}); ${updated} rows updated.`,
+    details: `${matches.length} matched of ${shops.length} shops (store:${strategies.storeCode} url:${strategies.url} phone:${strategies.phone} addr:${strategies.address}); ${updated} rows updated.`,
   });
 
   return NextResponse.json({
@@ -241,8 +251,8 @@ export async function GET(request) {
 }
 
 // ---------------------------------------------------------------------------
-// Normalization — matches the rules used everywhere else (Semrush sync
-// and shop matcher) so behavior stays consistent.
+// Normalization — matches the rules used by the shop matcher so behavior
+// stays consistent.
 // ---------------------------------------------------------------------------
 
 function normalizeUrl(url) {

@@ -5,23 +5,31 @@ import { useUser } from "../layout";
 import { getBrandConfig } from "@/lib/data";
 
 /**
- * Bulk-push one image to every shop in a brand via Semrush's per-location
- * image endpoint. Reaches every directory Semrush distributes to.
+ * Bulk-push one photo to every shop in a brand, straight to each Google
+ * Business Profile (v4 media API).
  *
  * Source modes:
- *   - Paste a public URL (the server fetches + base64-encodes)
- *   - Drag/drop or pick a file (we upload to Vercel Blob first, get a
- *     URL, then use it; falls back to paste-only if Blob isn't configured)
+ *   - Paste a public URL (Google fetches it)
+ *   - Drag/drop or pick a file (uploaded to Vercel Blob first, which gives
+ *     a public URL; falls back to paste-only if Blob isn't configured)
  *
- * Batching strategy: the bulk-image route handles N shops per call with a
- * 250ms server-side throttle between each. To stay under Vercel's 60s
- * Pro function timeout, the client chunks the brand's eligible shops into
- * BATCH_SIZE-sized groups and calls the route once per batch. ~30 shops
- * per batch fits ~32s of server work comfortably under 60s. A 1,300-shop
- * brand pushes in ~44 batches ≈ 25 minutes wall-clock. Cancel button
- * sets a ref the loop checks between batches.
+ * Batching: the server handles up to 50 shops per call with a 250ms
+ * throttle and a 60s time budget, returning remainingShopIds for anything
+ * it didn't reach. The client sends BATCH_SIZE shops per call and re-queues
+ * whatever comes back. Stop sets a ref the loop checks between batches.
  */
 const BATCH_SIZE = 30;
+
+const PHOTO_CATEGORIES = [
+  { id: "ADDITIONAL", label: "Additional photo", desc: "General gallery photo (default)" },
+  { id: "EXTERIOR", label: "Exterior", desc: "Outside of the shop" },
+  { id: "INTERIOR", label: "Interior", desc: "Inside the shop" },
+  { id: "TEAMS", label: "Team", desc: "Staff photo" },
+  { id: "AT_WORK", label: "At work", desc: "Service being performed" },
+  { id: "PRODUCT", label: "Product", desc: "Products or services" },
+  { id: "COVER", label: "Cover photo", desc: "Replaces the profile's cover image — use with care" },
+  { id: "PROFILE", label: "Logo", desc: "Replaces the profile logo — use with care" },
+];
 
 function chunkArray(arr, size) {
   const out = [];
@@ -29,31 +37,31 @@ function chunkArray(arr, size) {
   return out;
 }
 
-/**
- * Defensive string coercion at render sites. React error #31 fires if you
- * render an object directly into JSX; sometimes Semrush returns an error
- * shape like { code, id, message } and that object can leak into our
- * error rendering path. This converts safely: strings pass through,
- * non-strings get JSON-serialized so they at least display readably.
- * Logs to console when a non-string appears so we can trace the source
- * the next time it happens.
- */
+/** Defensive string coercion so a non-string error never reaches JSX. */
 function safeRenderable(val) {
   if (val == null) return "";
   if (typeof val === "string") return val;
   if (typeof val === "number" || typeof val === "boolean") return String(val);
   try {
-    console.warn("[listings-photos] non-string value in error render path", val);
     return JSON.stringify(val);
   } catch {
     return "[unrenderable]";
   }
 }
 
+async function readJson(res) {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const snippet = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+    throw new Error(`Server didn't return a readable answer (HTTP ${res.status}${snippet ? `: ${snippet}` : ""})`);
+  }
+}
+
 export default function ListingsPhotosPage() {
   const currentUser = useUser();
   const fileInputRef = useRef(null);
-  // Set true by the Stop button; the push loop checks between batches.
   const cancelRef = useRef(false);
 
   const [shops, setShops] = useState([]);
@@ -62,23 +70,18 @@ export default function ListingsPhotosPage() {
   const [brandFilter, setBrandFilter] = useState("");
   const [sourceUrl, setSourceUrl] = useState("");
   const [description, setDescription] = useState("");
-  // Metadata returned by /api/upload-image-blob — drives the preview block.
-  // { url, contentType, originalSize, originalWidth, originalHeight,
-  //   resizedSize, resizedWidth, resizedHeight, wasResized }
+  const [category, setCategory] = useState("ADDITIONAL");
   const [uploadMeta, setUploadMeta] = useState(null);
 
   const [skipAlreadyPushed, setSkipAlreadyPushed] = useState(true);
-  const [auditing, setAuditing] = useState(false);
 
   const [uploadingFile, setUploadingFile] = useState(false);
   const [uploadError, setUploadError] = useState(null);
 
   const [pushing, setPushing] = useState(false);
   const [stopping, setStopping] = useState(false);
-  // Live progress across batched runs. Set per batch so the UI updates
-  // every ~30s as a batch completes (and the user can hit Cancel between).
-  // { phase: 'sending'|'done'|'cancelled', batch, totalBatches,
-  //   totalEligible, totalSucceeded, totalFailed, totalSkipped, errors }
+  // { phase: 'sending'|'done'|'cancelled', batch, totalBatches, totalEligible,
+  //   totalSucceeded, totalFailed, totalSkipped, errors }
   const [batchProgress, setBatchProgress] = useState(null);
 
   const [history, setHistory] = useState([]);
@@ -87,16 +90,10 @@ export default function ListingsPhotosPage() {
   const [toast, setToast] = useState(null);
   const [dragOver, setDragOver] = useState(false);
 
-  // Toasts are persistent — dismissed by the × button. Auto-dismiss
-  // risked users missing outcomes of long-running pushes when they
-  // stepped away from the screen.
-  const showToast = (msg, isError) => {
-    setToast({ msg, isError });
-  };
+  // Toasts are persistent — dismissed by the × button.
+  const showToast = (msg, isError) => setToast({ msg, isError });
 
-  // Load shop list once on mount — we need it to count eligible shops
-  // per brand. Reuses /api/shops which returns the full lm_shop_numbers
-  // table with semrush_new_id populated where mapping has run.
+  // Shop list drives per-brand eligibility counts (shops with a GBP mapping).
   useEffect(() => {
     fetch("/api/shops")
       .then((r) => r.json())
@@ -108,12 +105,9 @@ export default function ListingsPhotosPage() {
   const fetchHistory = async (brand) => {
     setHistoryLoading(true);
     try {
-      // 1500 covers the biggest brand in a single bulk run.
-      // History is a UI display thing, not a paginated browse —
-      // the user wants to see the whole run, not a sample.
       const params = new URLSearchParams({ limit: "1500" });
       if (brand) params.set("brand", brand);
-      const res = await fetch(`/api/semrush/bulk-image?${params.toString()}`);
+      const res = await fetch(`/api/gbp/bulk-photo?${params.toString()}`);
       const data = await res.json();
       setHistory(Array.isArray(data.rows) ? data.rows : []);
     } catch {
@@ -126,15 +120,13 @@ export default function ListingsPhotosPage() {
     fetchHistory(brandFilter);
   }, [brandFilter]);
 
-  // Brands that actually have at least one shop in lm_shop_numbers.
-  // Sorted alphabetically by brand name for the picker.
   const brandSummary = useMemo(() => {
     const map = new Map();
     for (const s of shops) {
       if (!s.brand) continue;
       const existing = map.get(s.brand) || { brand: s.brand, total: 0, eligible: 0 };
       existing.total++;
-      if (s.semrush_new_id) existing.eligible++;
+      if (s.gbp_location_id && s.gbp_account_id) existing.eligible++;
       map.set(s.brand, existing);
     }
     return Array.from(map.values())
@@ -171,9 +163,7 @@ export default function ListingsPhotosPage() {
       setSourceUrl(data.url);
       setUploadMeta(data);
       const sizeKb = Math.round((data.resizedSize || file.size) / 1024);
-      const note = data.wasResized
-        ? `Resized to ${sizeKb} KB (${data.resizedWidth}×${data.resizedHeight})`
-        : `${sizeKb} KB`;
+      const note = data.wasResized ? `Resized to ${sizeKb} KB (${data.resizedWidth}×${data.resizedHeight})` : `${sizeKb} KB`;
       showToast(`Uploaded ${file.name} — ${note}`);
     } catch (e) {
       setUploadError(`Upload failed: ${e.message}`);
@@ -187,35 +177,6 @@ export default function ListingsPhotosPage() {
     setUploadError(null);
   };
 
-  const handleAudit = async () => {
-    if (!confirm("Audit recent FAILED image pushes? This checks Semrush to find ones that actually succeeded and updates the history.")) return;
-    setAuditing(true);
-    try {
-      const body = brandFilter ? { brand: brandFilter, hoursBack: 24 } : { hoursBack: 24 };
-      const res = await fetch("/api/admin/audit-image-pushes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      // Always log the full response — when fixed=0 the diagnostics field
-      // shows what the closest Semrush image's createDate was per row.
-      console.log("Audit result:", data);
-      if (!res.ok) {
-        showToast(safeRenderable(data?.error) || "Audit failed", true);
-      } else if (data.fixed === 0 && data.scanned > 0) {
-        showToast(`Scanned ${data.scanned} — no fixes. Check console for diagnostics (closest image gap per shop).`, true);
-        fetchHistory(brandFilter);
-      } else {
-        showToast(`Audit: scanned ${data.scanned}, fixed ${data.fixed}, still failed ${data.stillFailed}`);
-        fetchHistory(brandFilter);
-      }
-    } catch (e) {
-      showToast(`Audit error: ${e.message}`, true);
-    }
-    setAuditing(false);
-  };
-
   const handleDrop = (e) => {
     e.preventDefault();
     setDragOver(false);
@@ -223,17 +184,19 @@ export default function ListingsPhotosPage() {
     if (file) handleFileUpload(file);
   };
 
-  // ----- Bulk push (client-batched to stay under Vercel function timeout) -----
+  // ----- Bulk push -----
 
   const handlePush = async () => {
     if (!canPush) return;
+    const cat = PHOTO_CATEGORIES.find((c) => c.id === category);
+    if ((category === "COVER" || category === "PROFILE") &&
+        !confirm(`This replaces the ${cat.label.toLowerCase()} on every selected profile. Continue?`)) {
+      return;
+    }
 
-    // Build eligible-shop list locally so we can chunk and track progress
-    // without depending on the server to enumerate. Server still filters
-    // defensively, but the count drives the batch math here.
-    let eligibleShops = shops.filter((s) => s.brand === brandFilter && s.semrush_new_id);
+    let eligibleShops = shops.filter((s) => s.brand === brandFilter && s.gbp_location_id && s.gbp_account_id);
     if (eligibleShops.length === 0) {
-      showToast("No eligible shops for that brand", true);
+      showToast("No shops with a Google mapping for that brand", true);
       return;
     }
 
@@ -241,29 +204,19 @@ export default function ListingsPhotosPage() {
     setStopping(false);
     cancelRef.current = false;
 
-    // Skip-mode: ask the server which shops already have a SUCCESS row
-    // for this exact source URL, filter them out. Source URL identity is
-    // the dedup key — re-uploading the same file produces a new URL
-    // (Vercel Blob includes a timestamp), so a "redo with resized image"
-    // workflow correctly bypasses skip-mode.
-    let prePushSkipped = 0;
+    // Skip-mode: shops with a SUCCESS row for this exact source URL are
+    // left out. Re-uploading the same file produces a new Blob URL, so a
+    // deliberate redo bypasses this.
     if (skipAlreadyPushed) {
       try {
-        const params = new URLSearchParams({
-          brand: brandFilter,
-          state: "SUCCESS",
-          sourceUrl,
-          limit: "5000",
-        });
-        const res = await fetch(`/api/semrush/bulk-image?${params.toString()}`);
+        const params = new URLSearchParams({ brand: brandFilter, state: "SUCCESS", sourceUrl, limit: "5000" });
+        const res = await fetch(`/api/gbp/bulk-photo?${params.toString()}`);
         const data = await res.json();
         const alreadyShopIds = new Set((data.rows || []).map((r) => String(r.shop_id)));
         const before = eligibleShops.length;
         eligibleShops = eligibleShops.filter((s) => !alreadyShopIds.has(String(s.shop_id)));
-        prePushSkipped = before - eligibleShops.length;
-        if (prePushSkipped > 0) {
-          showToast(`Skip-mode: ${prePushSkipped} shops already received this image — skipping`);
-        }
+        const prePushSkipped = before - eligibleShops.length;
+        if (prePushSkipped > 0) showToast(`Skip-mode: ${prePushSkipped} shops already received this image — skipping`);
       } catch (e) {
         showToast(`Skip-mode lookup failed: ${e.message}. Pushing to all eligible.`, true);
       }
@@ -274,99 +227,61 @@ export default function ListingsPhotosPage() {
       }
     }
 
-    const allShopIds = eligibleShops.map((s) => s.shop_id);
-    const batches = chunkArray(allShopIds, BATCH_SIZE);
-
+    const batches = chunkArray(eligibleShops.map((s) => s.shop_id), BATCH_SIZE);
+    let totalBatches = batches.length;
     let totalSucceeded = 0;
     let totalFailed = 0;
     let totalSkipped = 0;
-    let allErrors = [];
+    const allErrors = [];
     let stopped = false;
 
-    setBatchProgress({
-      phase: "sending",
-      batch: 0,
-      totalBatches: batches.length,
-      totalEligible: eligibleShops.length,
-      totalSucceeded, totalFailed, totalSkipped,
-      errors: allErrors,
+    const snapshot = (phase, batch) => ({
+      phase, batch, totalBatches, totalEligible: eligibleShops.length,
+      totalSucceeded, totalFailed, totalSkipped, errors: allErrors,
     });
+    setBatchProgress(snapshot("sending", 0));
 
     for (let i = 0; i < batches.length; i++) {
       if (cancelRef.current) { stopped = true; break; }
-
-      setBatchProgress({
-        phase: "sending",
-        batch: i + 1,
-        totalBatches: batches.length,
-        totalEligible: eligibleShops.length,
-        totalSucceeded, totalFailed, totalSkipped,
-        errors: allErrors,
-      });
+      setBatchProgress(snapshot("sending", i + 1));
 
       try {
-        const res = await fetch("/api/semrush/bulk-image", {
+        const res = await fetch("/api/gbp/bulk-photo", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            brand: brandFilter,
-            sourceUrl,
-            description: description || undefined,
-            shopIds: batches[i],
-          }),
+          body: JSON.stringify({ brand: brandFilter, sourceUrl, category, description: description || undefined, shopIds: batches[i] }),
         });
-        const data = await res.json();
+        const data = await readJson(res);
         if (res.ok) {
           totalSucceeded += data.succeeded || 0;
           totalFailed += data.failed || 0;
           totalSkipped += data.skipped || 0;
-          if (Array.isArray(data.errors)) {
-            for (const err of data.errors) {
-              if (allErrors.length < 200) {
-                // Normalize at ingest so anything downstream is safe to
-                // render. Some Semrush error responses come back as
-                // { code, id, message } objects; coerce to a readable string.
-                allErrors.push({
-                  shopId: safeRenderable(err?.shopId),
-                  error: safeRenderable(err?.error),
-                });
-              }
-            }
+          for (const err of data.errors || []) {
+            if (allErrors.length < 200) allErrors.push({ shopId: safeRenderable(err?.shopId), error: safeRenderable(err?.error) });
+          }
+          if (Array.isArray(data.remainingShopIds) && data.remainingShopIds.length > 0) {
+            batches.splice(i + 1, 0, data.remainingShopIds);
+            totalBatches = batches.length;
           }
         } else {
           totalFailed += batches[i].length;
-          if (allErrors.length < 200) {
-            allErrors.push({
-              shopId: `batch-${i + 1}`,
-              error: safeRenderable(data?.error) || `HTTP ${res.status}`,
-            });
-          }
+          if (allErrors.length < 200) allErrors.push({ shopId: `batch-${i + 1}`, error: safeRenderable(data?.error) || `HTTP ${res.status}` });
         }
       } catch (e) {
         totalFailed += batches[i].length;
-        if (allErrors.length < 200) {
-          allErrors.push({ shopId: `batch-${i + 1}`, error: safeRenderable(e?.message || e) });
-        }
+        if (allErrors.length < 200) allErrors.push({ shopId: `batch-${i + 1}`, error: safeRenderable(e?.message || e) });
       }
     }
 
-    const finalPhase = stopped ? "cancelled" : "done";
-    setBatchProgress({
-      phase: finalPhase,
-      batch: batches.length,
-      totalBatches: batches.length,
-      totalEligible: eligibleShops.length,
-      totalSucceeded, totalFailed, totalSkipped,
-      errors: allErrors,
-    });
+    setBatchProgress(snapshot(stopped ? "cancelled" : "done", batches.length));
     fetchHistory(brandFilter);
     setPushing(false);
     setStopping(false);
     showToast(
       stopped
         ? `Cancelled — ${totalSucceeded}/${eligibleShops.length} pushed before stop`
-        : `Pushed image to ${totalSucceeded}/${eligibleShops.length} shops${totalFailed > 0 ? ` (${totalFailed} failed)` : ""}`,
-      stopped && totalSucceeded === 0
+        : `Pushed photo to ${totalSucceeded}/${eligibleShops.length} profiles${totalFailed > 0 ? ` (${totalFailed} failed)` : ""}`,
+      !stopped && totalFailed > 0
     );
   };
 
@@ -386,6 +301,8 @@ export default function ListingsPhotosPage() {
     );
   }
 
+  const selectedCategory = PHOTO_CATEGORIES.find((c) => c.id === category) || PHOTO_CATEGORIES[0];
+
   return (
     <>
       {toast && (
@@ -400,7 +317,7 @@ export default function ListingsPhotosPage() {
         <div>
           <h2 className="text-lg font-bold text-white">Bulk Push Listing Photos</h2>
           <p className="text-xs mt-0.5" style={{ color: "#666" }}>
-            Upload one image, push it to every shop in a brand. Reaches every directory Semrush distributes to.
+            Upload one image and add it to every Google Business Profile in a brand.
           </p>
         </div>
       </div>
@@ -409,96 +326,59 @@ export default function ListingsPhotosPage() {
       <div className="rounded-xl p-5 mb-5" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
         <h4 className="text-sm font-semibold text-white mb-3">Image source</h4>
 
-        {/* File drop zone */}
         <div
           className="rounded-lg p-5 mb-3 text-center cursor-pointer transition-colors"
-          style={{
-            background: dragOver ? "#0c1a2e" : "#1a1a1d",
-            border: `2px dashed ${dragOver ? "#93c5fd" : uploadingFile ? "#555" : "#2a2a2e"}`,
-          }}
+          style={{ background: dragOver ? "#0c1a2e" : "#1a1a1d", border: `2px dashed ${dragOver ? "#93c5fd" : uploadingFile ? "#555" : "#2a2a2e"}` }}
           onClick={() => !uploadingFile && fileInputRef.current?.click()}
           onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
         >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/jpg,image/webp"
-            className="hidden"
-            onChange={(e) => handleFileUpload(e.target.files?.[0])}
-          />
+          <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/jpg,image/webp" className="hidden" onChange={(e) => handleFileUpload(e.target.files?.[0])} />
           {uploadingFile ? (
             <div className="text-sm" style={{ color: "#93c5fd" }}>Uploading…</div>
           ) : (
             <div>
               <div className="text-2xl mb-2">🖼️</div>
               <div className="text-sm font-semibold text-white">Drag a PNG / JPG / WebP here, or click to browse</div>
-              <p className="text-[10px] mt-1" style={{ color: "#555" }}>
-                Up to 10 MB. Hosted on Vercel Blob; the URL appears below.
-              </p>
+              <p className="text-[10px] mt-1" style={{ color: "#555" }}>Up to 10 MB. Hosted on Vercel Blob so Google can fetch it; the URL appears below. Google wants at least 250×250 px, JPG or PNG.</p>
             </div>
           )}
         </div>
-        {uploadError && (
-          <p className="text-[11px] mb-3" style={{ color: "#f87171" }}>
-            {uploadError}
-          </p>
-        )}
+        {uploadError && <p className="text-[11px] mb-3" style={{ color: "#f87171" }}>{uploadError}</p>}
 
-        {/* Preview block — shows the actual image Semrush will receive */}
         {sourceUrl && (
           <div className="mb-3 p-3 rounded-md flex items-start gap-3" style={{ background: "#0c0c0e", border: "1px solid #2a2a2e" }}>
-            <img
-              src={sourceUrl}
-              alt="Preview"
-              style={{ width: 80, height: 80, objectFit: "cover", borderRadius: 4, background: "#1a1a1d", border: "1px solid #222", flexShrink: 0 }}
-              onError={(e) => { e.currentTarget.style.display = "none"; }}
-            />
+            <img src={sourceUrl} alt="Preview" style={{ width: 80, height: 80, objectFit: "cover", borderRadius: 4, background: "#1a1a1d", border: "1px solid #222", flexShrink: 0 }} onError={(e) => { e.currentTarget.style.display = "none"; }} />
             <div className="flex-1 min-w-0">
-              <div className="text-xs font-semibold text-white truncate">Preview — this is what Semrush will receive</div>
+              <div className="text-xs font-semibold text-white truncate">Preview — this is what Google will fetch</div>
               {uploadMeta ? (
                 <div className="text-[11px] mt-1" style={{ color: "#888" }}>
                   {uploadMeta.wasResized ? (
                     <>
                       <span style={{ color: "#34d399" }}>Resized</span>: {Math.round(uploadMeta.originalSize / 1024)} KB
                       {uploadMeta.originalWidth ? ` (${uploadMeta.originalWidth}×${uploadMeta.originalHeight})` : ""}
-                      {" → "}
-                      {Math.round(uploadMeta.resizedSize / 1024)} KB
+                      {" → "}{Math.round(uploadMeta.resizedSize / 1024)} KB
                       {uploadMeta.resizedWidth ? ` (${uploadMeta.resizedWidth}×${uploadMeta.resizedHeight})` : ""}
-                      {" · "}
-                      <span style={{ color: "#aaa" }}>{uploadMeta.contentType}</span>
+                      {" · "}<span style={{ color: "#aaa" }}>{uploadMeta.contentType}</span>
                     </>
                   ) : (
                     <>
                       {Math.round((uploadMeta.resizedSize || uploadMeta.originalSize) / 1024)} KB
                       {uploadMeta.resizedWidth ? ` (${uploadMeta.resizedWidth}×${uploadMeta.resizedHeight})` : ""}
-                      {" · "}
-                      <span style={{ color: "#aaa" }}>{uploadMeta.contentType}</span>
-                      {" · No resize needed"}
+                      {" · "}<span style={{ color: "#aaa" }}>{uploadMeta.contentType}</span>{" · No resize needed"}
                     </>
                   )}
                 </div>
               ) : (
-                <div className="text-[11px] mt-1" style={{ color: "#666" }}>
-                  Pasted URL — no resize applied. If the image is large ({"> 1 MB"}) consider uploading instead so the server can resize.
-                </div>
+                <div className="text-[11px] mt-1" style={{ color: "#666" }}>Pasted URL — Google fetches it directly, so it must be publicly reachable.</div>
               )}
-              <button
-                onClick={handleClearUpload}
-                className="text-[10px] mt-1.5 px-2 py-0.5 rounded"
-                style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#aaa" }}
-              >
-                Replace
-              </button>
+              <button onClick={handleClearUpload} className="text-[10px] mt-1.5 px-2 py-0.5 rounded" style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#aaa" }}>Replace</button>
             </div>
           </div>
         )}
 
-        {/* URL field — populated by the upload OR pasted directly */}
-        <label className="block text-[11px] font-semibold uppercase tracking-wider mb-1.5" style={{ color: "#777" }}>
-          Source URL (or paste one)
-        </label>
+        <label className="block text-[11px] font-semibold uppercase tracking-wider mb-1.5" style={{ color: "#777" }}>Source URL (or paste one)</label>
         <input
           value={sourceUrl}
           onChange={(e) => { setSourceUrl(e.target.value); setUploadMeta(null); }}
@@ -507,16 +387,29 @@ export default function ListingsPhotosPage() {
           style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd" }}
         />
 
-        <label className="block text-[11px] font-semibold uppercase tracking-wider mb-1.5" style={{ color: "#777" }}>
-          Description <span style={{ color: "#555" }}>(optional caption, applied to every shop)</span>
-        </label>
-        <input
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder="e.g. Auto Glass Now exterior"
-          className="w-full px-3 py-2 rounded-md text-xs"
-          style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd" }}
-        />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-[11px] font-semibold uppercase tracking-wider mb-1.5" style={{ color: "#777" }}>Photo type</label>
+            <select value={category} onChange={(e) => setCategory(e.target.value)} className="w-full px-3 py-2 rounded-md text-xs" style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd" }}>
+              {PHOTO_CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+            </select>
+            <p className="text-[10px] mt-1" style={{ color: category === "COVER" || category === "PROFILE" ? "#fbbf24" : "#555" }}>{selectedCategory.desc}</p>
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold uppercase tracking-wider mb-1.5" style={{ color: "#777" }}>
+              Description <span style={{ color: "#555" }}>(optional)</span>
+            </label>
+            <input
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="e.g. Auto Glass Now exterior"
+              disabled={category === "COVER"}
+              className="w-full px-3 py-2 rounded-md text-xs"
+              style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd", opacity: category === "COVER" ? 0.5 : 1 }}
+            />
+            {category === "COVER" && <p className="text-[10px] mt-1" style={{ color: "#555" }}>Google does not accept a description on cover photos.</p>}
+          </div>
+        </div>
       </div>
 
       {/* Brand picker */}
@@ -525,23 +418,18 @@ export default function ListingsPhotosPage() {
         {shopsLoading ? (
           <div className="text-xs" style={{ color: "#666" }}>Loading shops…</div>
         ) : brandSummary.length === 0 ? (
-          <div className="text-xs" style={{ color: "#666" }}>No shops in lm_shop_numbers. Import some on the Shop Numbers page first.</div>
+          <div className="text-xs" style={{ color: "#666" }}>No shops in the shop-number table. Import some on the Shop Numbers page first.</div>
         ) : (
           <div className="flex flex-wrap gap-2">
             {brandSummary.map((b) => {
               const active = brandFilter === b.brand;
-              const eligibility = b.eligible === b.total
-                ? `${b.total} shops`
-                : `${b.eligible}/${b.total} eligible`;
+              const eligibility = b.eligible === b.total ? `${b.total} shops` : `${b.eligible}/${b.total} mapped`;
               return (
                 <button
                   key={b.brand}
                   onClick={() => setBrandFilter(active ? "" : b.brand)}
                   className="px-3 py-2 rounded-lg text-left transition-all"
-                  style={{
-                    background: active ? b.config.color + "30" : b.config.color + "10",
-                    border: `1.5px solid ${active ? b.config.color : b.config.color + "30"}`,
-                  }}
+                  style={{ background: active ? b.config.color + "30" : b.config.color + "10", border: `1.5px solid ${active ? b.config.color : b.config.color + "30"}` }}
                 >
                   <div className="text-xs font-semibold" style={{ color: b.config.color }}>{b.config.name}</div>
                   <div className="text-[10px] mt-0.5" style={{ color: active ? "#ddd" : "#888" }}>{eligibility}</div>
@@ -553,8 +441,8 @@ export default function ListingsPhotosPage() {
 
         {selectedBrandStats && selectedBrandStats.eligible < selectedBrandStats.total && (
           <p className="text-[11px] mt-3" style={{ color: "#fbbf24" }}>
-            ⚠ {selectedBrandStats.total - selectedBrandStats.eligible} {selectedBrandStats.config.name} shops have no rich-API mapping and will be skipped.
-            Run <strong>Sync Rich Mappings</strong> on the Admin page to enable them.
+            ⚠ {selectedBrandStats.total - selectedBrandStats.eligible} {selectedBrandStats.config.name} shops have no Google mapping and will be skipped.
+            Run <strong>Sync GBP mappings</strong> on the Admin page to enable them.
           </p>
         )}
       </div>
@@ -564,54 +452,33 @@ export default function ListingsPhotosPage() {
         <div className="flex-1 min-w-0 pr-4">
           <div className="text-sm font-semibold text-white">
             {brandFilter && selectedBrandStats
-              ? `Push to ${selectedBrandStats.eligible} ${selectedBrandStats.config.name} shop${selectedBrandStats.eligible === 1 ? "" : "s"}`
+              ? `Push to ${selectedBrandStats.eligible} ${selectedBrandStats.config.name} profile${selectedBrandStats.eligible === 1 ? "" : "s"}`
               : "Pick a brand and image source"}
           </div>
           <p className="text-[11px] mt-0.5" style={{ color: "#666" }}>
             {brandFilter && selectedBrandStats
-              ? `Runs in batches of ${BATCH_SIZE} shops to stay under Vercel's 60s function timeout. ${Math.ceil(selectedBrandStats.eligible / BATCH_SIZE)} batches · ~${Math.ceil(selectedBrandStats.eligible * 1.05 / 60)} min wall-clock. Keep this tab open.`
-              : "Image upload + brand selection + at least one eligible shop are required."}
+              ? `Runs in batches of ${BATCH_SIZE} shops. About ${Math.ceil(selectedBrandStats.eligible * 0.6 / 60)} min wall-clock. Keep this tab open.`
+              : "Image upload + brand selection + at least one mapped shop are required."}
           </p>
           <label className="flex items-center gap-1.5 mt-2 text-[11px] cursor-pointer" style={{ color: "#aaa" }}>
-            <input
-              type="checkbox"
-              checked={skipAlreadyPushed}
-              onChange={(e) => setSkipAlreadyPushed(e.target.checked)}
-              style={{ accentColor: "#93c5fd" }}
-            />
+            <input type="checkbox" checked={skipAlreadyPushed} onChange={(e) => setSkipAlreadyPushed(e.target.checked)} style={{ accentColor: "#93c5fd" }} />
             Skip shops that already received this exact image
             <span style={{ color: "#555", fontWeight: "normal" }} className="ml-1">(matches by source URL)</span>
           </label>
         </div>
         <div className="flex gap-2">
           {pushing && (
-            <button
-              onClick={handleStop}
-              disabled={stopping}
-              className="px-3 py-1.5 rounded-md text-xs font-semibold"
-              style={{
-                background: stopping ? "#1c1c1f" : "#2d0a0a",
-                border: `1px solid ${stopping ? "#2a2a2e" : "#5c1a1a"}`,
-                color: stopping ? "#666" : "#f87171",
-                cursor: stopping ? "default" : "pointer",
-              }}
-            >
+            <button onClick={handleStop} disabled={stopping} className="px-3 py-1.5 rounded-md text-xs font-semibold" style={{ background: stopping ? "#1c1c1f" : "#2d0a0a", border: `1px solid ${stopping ? "#2a2a2e" : "#5c1a1a"}`, color: stopping ? "#666" : "#f87171", cursor: stopping ? "default" : "pointer" }}>
               {stopping ? "Stopping…" : "Stop"}
             </button>
           )}
-          <button
-            onClick={handlePush}
-            disabled={!canPush}
-            className="px-6 py-2.5 rounded-md text-sm font-semibold text-white"
-            style={{ background: "#E31837", opacity: canPush ? 1 : 0.5 }}
-          >
-            {pushing ? "Pushing…" : "Push to Semrush"}
+          <button onClick={handlePush} disabled={!canPush} className="px-6 py-2.5 rounded-md text-sm font-semibold text-white" style={{ background: "#E31837", opacity: canPush ? 1 : 0.5 }}>
+            {pushing ? "Pushing…" : "Push to Google"}
           </button>
         </div>
       </div>
 
-      {/* Live batch progress — appears during a run; stays through completion
-          (replaced/augmented by pushResult below once done) */}
+      {/* Live batch progress */}
       {batchProgress && (
         <div className="rounded-xl p-5 mb-5" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
           <div className="flex justify-between items-baseline mb-3">
@@ -628,35 +495,17 @@ export default function ListingsPhotosPage() {
               {batchProgress.totalSucceeded + batchProgress.totalFailed + batchProgress.totalSkipped} / {batchProgress.totalEligible}
             </span>
           </div>
-          {/* Progress bar */}
           <div className="w-full h-1.5 rounded-full overflow-hidden mb-3" style={{ background: "#111113" }}>
-            <div
-              className="h-full transition-all"
-              style={{
-                width: `${batchProgress.totalEligible > 0 ? ((batchProgress.totalSucceeded + batchProgress.totalFailed + batchProgress.totalSkipped) / batchProgress.totalEligible) * 100 : 0}%`,
-                background: batchProgress.phase === "cancelled" ? "#fbbf24" : "#34d399",
-              }}
-            />
+            <div className="h-full transition-all" style={{ width: `${batchProgress.totalEligible > 0 ? ((batchProgress.totalSucceeded + batchProgress.totalFailed + batchProgress.totalSkipped) / batchProgress.totalEligible) * 100 : 0}%`, background: batchProgress.phase === "cancelled" ? "#fbbf24" : "#34d399" }} />
           </div>
           <div className="grid grid-cols-3 gap-2 text-[11px]">
-            <div>
-              <div style={{ color: "#888" }}>Pushed</div>
-              <div className="font-bold" style={{ color: "#34d399" }}>{batchProgress.totalSucceeded}</div>
-            </div>
-            <div>
-              <div style={{ color: "#888" }}>Failed</div>
-              <div className="font-bold" style={{ color: batchProgress.totalFailed > 0 ? "#f87171" : "#555" }}>{batchProgress.totalFailed}</div>
-            </div>
-            <div>
-              <div style={{ color: "#888" }}>Skipped (no mapping)</div>
-              <div className="font-bold" style={{ color: batchProgress.totalSkipped > 0 ? "#fbbf24" : "#555" }}>{batchProgress.totalSkipped}</div>
-            </div>
+            <div><div style={{ color: "#888" }}>Pushed</div><div className="font-bold" style={{ color: "#34d399" }}>{batchProgress.totalSucceeded}</div></div>
+            <div><div style={{ color: "#888" }}>Failed</div><div className="font-bold" style={{ color: batchProgress.totalFailed > 0 ? "#f87171" : "#555" }}>{batchProgress.totalFailed}</div></div>
+            <div><div style={{ color: "#888" }}>Skipped (no mapping)</div><div className="font-bold" style={{ color: batchProgress.totalSkipped > 0 ? "#fbbf24" : "#555" }}>{batchProgress.totalSkipped}</div></div>
           </div>
           {batchProgress.errors.length > 0 && (
             <div className="mt-3 pt-3" style={{ borderTop: "1px solid #2a2a2e" }}>
-              <div className="text-[10px] font-bold uppercase tracking-wider mb-1.5" style={{ color: "#f87171" }}>
-                Failures (first {Math.min(batchProgress.errors.length, 30)})
-              </div>
+              <div className="text-[10px] font-bold uppercase tracking-wider mb-1.5" style={{ color: "#f87171" }}>Failures (first {Math.min(batchProgress.errors.length, 30)})</div>
               <div className="space-y-0.5 max-h-40 overflow-auto">
                 {batchProgress.errors.slice(0, 30).map((e, i) => (
                   <div key={i} className="text-[10px] flex gap-2 font-mono">
@@ -675,100 +524,45 @@ export default function ListingsPhotosPage() {
         <div className="flex justify-between items-center px-4 py-3" style={{ borderBottom: "1px solid #1e1e22" }}>
           <h4 className="text-xs font-bold uppercase tracking-wider" style={{ color: "#aaa" }}>
             Recent Pushes {brandFilter && selectedBrandStats ? `(${selectedBrandStats.config.name})` : "(all brands)"}
-            {history.length > 0 && (
-              <span className="ml-2 text-[10px] font-normal" style={{ color: "#666" }}>
-                showing {history.length}
-              </span>
-            )}
+            {history.length > 0 && <span className="ml-2 text-[10px] font-normal" style={{ color: "#666" }}>showing {history.length}</span>}
           </h4>
-          <div className="flex gap-2">
-            {currentUser?.role === "admin" && (
-              <button
-                onClick={handleAudit}
-                disabled={auditing}
-                title="Check recent FAILED rows against Semrush; flip to SUCCESS for ones the image actually landed on."
-                className="px-3 py-1 rounded text-[11px] font-semibold"
-                style={{
-                  background: "#1c1c1f",
-                  border: "1px solid #2a2a2e",
-                  color: auditing ? "#666" : "#93c5fd",
-                  opacity: auditing ? 0.6 : 1,
-                }}
-              >
-                {auditing ? "Auditing…" : "Audit Failed"}
-              </button>
-            )}
-            <button
-              onClick={() => fetchHistory(brandFilter)}
-              className="px-3 py-1 rounded text-[11px] font-semibold"
-              style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#aaa" }}
-            >
-              Refresh
-            </button>
-          </div>
+          <button onClick={() => fetchHistory(brandFilter)} className="px-3 py-1 rounded text-[11px] font-semibold" style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#aaa" }}>Refresh</button>
         </div>
         {historyLoading ? (
           <div className="py-8 text-center text-xs" style={{ color: "#666" }}>Loading…</div>
         ) : history.length === 0 ? (
-          <div className="py-8 text-center text-xs" style={{ color: "#666" }}>No image pushes yet.</div>
+          <div className="py-8 text-center text-xs" style={{ color: "#666" }}>No photo pushes yet.</div>
         ) : (
-          <div className="divide-y" style={{ borderColor: "#1a1a1d" }}>
+          <div>
             {history.map((row) => {
               const config = getBrandConfig(row.brand);
               const stateColor = row.state === "SUCCESS" ? "#34d399" : row.state === "FAILED" ? "#f87171" : "#fbbf24";
+              const img = row.google_url || (row.state === "SUCCESS" ? row.source_url : null);
               return (
                 <div key={row.id} className="px-4 py-3 flex items-start gap-3" style={{ borderTop: "1px solid #1a1a1d" }}>
                   <span className="w-1 h-10 rounded-sm flex-shrink-0" style={{ background: config.color }} />
-
-                  {/* Inline thumbnail. Semrush's storage URL serves the
-                      image bytes; rendering via <img> bypasses the
-                      Content-Disposition: attachment that makes clicking
-                      a link trigger a download. */}
-                  {row.semrush_image_url && row.state === "SUCCESS" ? (
-                    <a href={row.semrush_image_url} target="_blank" rel="noopener noreferrer" className="flex-shrink-0" title="Open image (browser may download due to Semrush storage headers)">
-                      <img
-                        src={row.semrush_image_url}
-                        alt={`Image for shop ${row.shop_id || row.semrush_new_id}`}
-                        style={{ width: 48, height: 48, objectFit: "cover", borderRadius: 4, background: "#0c0c0e", border: "1px solid #2a2a2e" }}
-                        loading="lazy"
-                        onError={(e) => { e.currentTarget.style.display = "none"; }}
-                      />
+                  {img ? (
+                    <a href={img} target="_blank" rel="noopener noreferrer" className="flex-shrink-0" title="Open image">
+                      <img src={img} alt={`Photo for shop ${row.shop_id}`} style={{ width: 48, height: 48, objectFit: "cover", borderRadius: 4, background: "#0c0c0e", border: "1px solid #2a2a2e" }} loading="lazy" onError={(e) => { e.currentTarget.style.display = "none"; }} />
                     </a>
                   ) : (
                     <div className="flex-shrink-0" style={{ width: 48, height: 48, borderRadius: 4, background: "#1a1a1d", border: "1px solid #222" }} />
                   )}
-
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      {row.shop_id && (
-                        <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded" style={{ background: "#0c1a2e", color: "#93c5fd" }}>
-                          #{row.shop_id}
-                        </span>
-                      )}
+                      {row.shop_id && <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded" style={{ background: "#0c1a2e", color: "#93c5fd" }}>#{row.shop_id}</span>}
                       <span className="text-xs" style={{ color: config.color }}>{config.name}</span>
-                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded uppercase" style={{ background: stateColor + "20", color: stateColor, border: `1px solid ${stateColor}40` }}>
-                        {row.state}
-                      </span>
-                      <span className="text-[10px]" style={{ color: "#555" }}>
-                        {row.pushed_at ? new Date(row.pushed_at).toLocaleString() : "—"}
-                      </span>
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded uppercase" style={{ background: stateColor + "20", color: stateColor, border: `1px solid ${stateColor}40` }}>{row.state}</span>
+                      {row.category && row.category !== "ADDITIONAL" && <span className="text-[10px] font-mono" style={{ color: "#888" }}>{row.category}</span>}
+                      <span className="text-[10px]" style={{ color: "#555" }}>{row.pushed_at ? new Date(row.pushed_at).toLocaleString() : "—"}</span>
                       {row.pushed_by && <span className="text-[10px]" style={{ color: "#666" }}>by {row.pushed_by}</span>}
                     </div>
-                    {row.semrush_image_url && (
+                    {row.google_url && (
                       <div className="text-[10px] font-mono truncate mt-1" style={{ color: "#666" }}>
-                        <a href={row.semrush_image_url} target="_blank" rel="noopener noreferrer" style={{ color: "#93c5fd", textDecoration: "underline" }}>
-                          Open image ↗
-                        </a>
-                        <span style={{ color: "#555" }} className="ml-2">
-                          (browser may download instead of display — that&apos;s a Semrush storage header thing; thumbnail at left is the same image)
-                        </span>
+                        <a href={row.google_url} target="_blank" rel="noopener noreferrer" style={{ color: "#93c5fd", textDecoration: "underline" }}>Open on Google ↗</a>
                       </div>
                     )}
-                    {row.error_message && (
-                      <div className="text-[10px] font-mono mt-1" style={{ color: "#f87171" }}>
-                        {safeRenderable(row.error_message)}
-                      </div>
-                    )}
+                    {row.error_message && <div className="text-[10px] font-mono mt-1" style={{ color: "#f87171" }}>{safeRenderable(row.error_message)}</div>}
                   </div>
                 </div>
               );

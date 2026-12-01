@@ -318,8 +318,6 @@ export default function AdminPage() {
   const [brands, setBrands] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  const [syncResult, setSyncResult] = useState(null);
   const [gbpSyncing, setGbpSyncing] = useState(false);
   const [gbpSyncResult, setGbpSyncResult] = useState(null);
   const [createdCredential, setCreatedCredential] = useState(null);
@@ -328,7 +326,7 @@ export default function AdminPage() {
   useEffect(() => {
     Promise.all([
       fetch("/api/users").then((r) => r.json()),
-      fetch("/api/semrush/locations").then((r) => r.json()),
+      fetch("/api/locations").then((r) => r.json()),
     ])
       .then(([userData, locData]) => {
         setUsers(userData.users || []);
@@ -431,26 +429,6 @@ export default function AdminPage() {
     setGbpSyncing(false);
   };
 
-  const handleSyncRichMappings = async () => {
-    if (syncing) return;
-    setSyncing(true);
-    setSyncResult(null);
-    try {
-      const res = await fetch("/api/db/sync-rich-mappings", { method: "POST" });
-      const data = await res.json();
-      if (res.ok) {
-        setSyncResult(data);
-        showToast(`Mapping synced: ${data.matched}/${data.oldCount} locations matched`);
-        logActivity("Synced rich-field mappings", `${data.matched} matched, ${data.updated} shop rows updated`);
-      } else {
-        showToast(`Sync failed: ${data.error || res.status}`);
-      }
-    } catch (e) {
-      showToast(`Sync failed: ${e.message}`);
-    }
-    setSyncing(false);
-  };
-
   const handleDelete = async (user) => {
     setSaving(true);
     try {
@@ -487,7 +465,7 @@ export default function AdminPage() {
       <div className="flex flex-wrap justify-between items-center gap-3 mb-5">
         <div>
           <h2 className="text-lg font-bold text-white">User Management</h2>
-          <p className="text-xs mt-0.5" style={{ color: "#666" }}>Add team members without additional Semrush seats — {brands.length} brands available</p>
+          <p className="text-xs mt-0.5" style={{ color: "#666" }}>Add team members and scope them to brands — {brands.length} brands available</p>
         </div>
         <button onClick={() => setEditingUser(null)} className="px-4 py-2 rounded-md text-xs font-semibold text-white" style={{ background: "#a78bfa" }}>+ Add User</button>
       </div>
@@ -515,61 +493,9 @@ export default function AdminPage() {
       <div className="mt-5 p-4 rounded-lg" style={{ background: "#1a1a1d", border: "1px solid #222" }}>
         <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
           <div>
-            <h4 className="text-xs font-bold" style={{ color: "#aaa" }}>Semrush Integration</h4>
-            <p className="text-[11px] mt-0.5" style={{ color: "#666" }}>
-              Map old-API location IDs to new-API IDs so rich fields (description, categories, coordinates, social) can load.
-            </p>
-          </div>
-          <button
-            onClick={handleSyncRichMappings}
-            disabled={syncing}
-            className="px-4 py-2 rounded-md text-xs font-semibold text-white transition-opacity"
-            style={{ background: "#0ea5e9", opacity: syncing ? 0.5 : 1 }}
-          >
-            {syncing ? "Syncing…" : "Sync rich-field mappings"}
-          </button>
-        </div>
-        {syncResult && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] mb-3">
-            <div className="px-3 py-2 rounded" style={{ background: "#0f1419", border: "1px solid #1e2a30" }}>
-              <div style={{ color: "#888" }}>Old API locations</div>
-              <div className="text-base font-bold text-white">{syncResult.oldCount}</div>
-            </div>
-            <div className="px-3 py-2 rounded" style={{ background: "#0f1419", border: "1px solid #1e2a30" }}>
-              <div style={{ color: "#888" }}>New API locations</div>
-              <div className="text-base font-bold text-white">{syncResult.newCount}</div>
-            </div>
-            <div className="px-3 py-2 rounded" style={{ background: "#0f1419", border: "1px solid #1e2a30" }}>
-              <div style={{ color: "#888" }}>Matched</div>
-              <div className="text-base font-bold" style={{ color: "#34d399" }}>{syncResult.matched}</div>
-            </div>
-            <div className="px-3 py-2 rounded" style={{ background: "#0f1419", border: "1px solid #1e2a30" }}>
-              <div style={{ color: "#888" }}>Shop rows updated</div>
-              <div className="text-base font-bold text-white">{syncResult.updated}</div>
-            </div>
-            <div className="col-span-2 sm:col-span-4 text-[11px] mt-1" style={{ color: "#666" }}>
-              By strategy — url: {syncResult.strategies.url} · phone: {syncResult.strategies.phone} · address: {syncResult.strategies.address}
-              {syncResult.missing > 0 && ` · matched-but-no-shop-row: ${syncResult.missing}`}
-              {syncResult.ambiguous > 0 && ` · ambiguous: ${syncResult.ambiguous}`}
-            </div>
-            {syncResult.dbErrors && syncResult.dbErrors.length > 0 && (
-              <div className="col-span-2 sm:col-span-4 px-3 py-2 rounded text-[11px]" style={{ background: "#2d0a0a", border: "1px solid #5c1a1a", color: "#f87171" }}>
-                <div className="font-semibold mb-1">Database errors (first {syncResult.dbErrors.length}):</div>
-                {syncResult.dbErrors.map((e, i) => (
-                  <div key={i} className="font-mono text-[10px] leading-snug">{e}</div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      <div className="mt-5 p-4 rounded-lg" style={{ background: "#1a1a1d", border: "1px solid #222" }}>
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-          <div>
             <h4 className="text-xs font-bold" style={{ color: "#aaa" }}>Google Business Profile Integration</h4>
             <p className="text-[11px] mt-0.5" style={{ color: "#666" }}>
-              Connect the admin Google account (once) and map shops to their GBP locations. Required before any bulk-post-to-GBP feature can run.
+              Connect one Google account with Manager access to every Business Profile account (once), then map shops to their profiles. Everything in this app reads and writes through that connection.
             </p>
           </div>
           <div className="flex gap-2">
@@ -609,7 +535,7 @@ export default function AdminPage() {
               <div className="text-base font-bold text-white">{gbpSyncResult.updated}</div>
             </div>
             <div className="col-span-2 sm:col-span-4 text-[11px] mt-1" style={{ color: "#666" }}>
-              By strategy — url: {gbpSyncResult.strategies.url} · phone: {gbpSyncResult.strategies.phone} · address: {gbpSyncResult.strategies.address}
+              By strategy — store code: {gbpSyncResult.strategies.storeCode || 0} · url: {gbpSyncResult.strategies.url} · phone: {gbpSyncResult.strategies.phone} · address: {gbpSyncResult.strategies.address}
               {gbpSyncResult.unmatched > 0 && ` · unmatched: ${gbpSyncResult.unmatched}`}
               {gbpSyncResult.ambiguous > 0 && ` · ambiguous: ${gbpSyncResult.ambiguous}`}
             </div>

@@ -1,11 +1,53 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+/**
+ * Holiday Hours Import — writes holiday (special) hours
+ * straight to Google Business Profile.
+ *
+ * Same CSV (Franchise ID, Holiday, Holiday Open, Holiday Close [, Holiday 2
+ * ...]). Rows match shops in lm_shop_numbers that carry a gbp_location_id.
+ * Open/Close of "REMOVE" takes the date off the profile. For each shop the
+ * server reads the profile's current special hours, replaces only the
+ * CSV's dates, and writes the list back — other dates are untouched.
+ *
+ * Push flow mirrors /dashboard/gbp-posts: chunks of 50 to
+ * /api/gbp/holiday-push with a batchId; the server may hand back
+ * remainingShopIds when its time budget runs out, which get re-queued.
+ */
 
-export default function HolidayImportPage() {
+import { useState, useRef, useEffect, useMemo } from "react";
+import { useUser } from "../layout";
+import { getBrandConfig } from "@/lib/data";
+import { describePeriod } from "@/lib/gbp-hours";
+
+const BATCH_SIZE = 50;
+const INTER_BATCH_DELAY_MS = 3000;
+
+function chunkArray(arr, size) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+
+function describeEntry(hh) {
+  if (hh.type === "REMOVE") return `${hh.day}: Remove`;
+  if (hh.type === "CLOSED") return `${hh.day}: Closed`;
+  if (hh.type === "OPENED_ALL_DAY") return `${hh.day}: Open 24h`;
+  const t = hh.times?.[0];
+  return `${hh.day}: ${t ? `${t.from}–${t.to}` : "?"}`;
+}
+
+function entryColors(type) {
+  if (type === "REMOVE") return { bg: "#2d1b0020", fg: "#fbbf24", border: "#8b6b2040" };
+  if (type === "CLOSED") return { bg: "#2d0a0a20", fg: "#f87171", border: "#5c1a1a40" };
+  return { bg: "#0d281820", fg: "#34d399", border: "#2d5a2d40" };
+}
+
+export default function GbpHolidayImportPage() {
+  const user = useUser();
+  const canPush = user && ["admin", "manager"].includes(user.role);
+
   const fileInputRef = useRef(null);
-  // Set true by the Stop button; the push loop checks it before each batch
-  // and during the inter-batch wait so a cancel takes effect within ~1s.
   const cancelRef = useRef(false);
   const [dragOver, setDragOver] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -16,73 +58,77 @@ export default function HolidayImportPage() {
   const [pushResult, setPushResult] = useState(null);
   const [toast, setToast] = useState(null);
 
-  // Template generator — fetched once on mount so the brand picker and
-  // shop counts work without waiting for a file upload.
-  const [allLocations, setAllLocations] = useState([]);
-  const [brandList, setBrandList] = useState([]);
+  // Shops (for the template generator) and import history.
+  const [shops, setShops] = useState([]);
+  const [history, setHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [expandedBatchId, setExpandedBatchId] = useState(null);
+  const [detailByBatch, setDetailByBatch] = useState({});
+
+  // Template generator.
   const [tmplBrand, setTmplBrand] = useState("");
   const [tmplDate, setTmplDate] = useState("");
-  const [tmplClosed, setTmplClosed] = useState(true);
+  const [tmplMode, setTmplMode] = useState("closed"); // closed | hours | remove
   const [tmplOpen, setTmplOpen] = useState("09:00");
   const [tmplClose, setTmplClose] = useState("17:00");
 
   useEffect(() => {
-    fetch("/api/semrush/locations")
+    fetch("/api/shops")
       .then((r) => r.json())
-      .then((d) => {
-        setAllLocations(d.locations || []);
-        setBrandList(d.brands || []);
-      })
+      .then((d) => setShops(d.shops || []))
       .catch(() => {});
+    fetchHistory();
   }, []);
 
-  // Toasts on this page carry the outcome of long-running actions
-  // (CSV parse, batched push) — auto-dismiss risks the user missing
-  // a failure they were away from the screen for. Persistent until
-  // manually closed via the × button in the toast.
-  const showToast = (msg, isError) => {
-    setToast({ msg, isError });
+  const fetchHistory = async () => {
+    setHistoryLoading(true);
+    try {
+      const res = await fetch("/api/gbp/holiday-push?limit=25");
+      const data = await res.json();
+      setHistory(data.batches || []);
+    } catch {
+      /* history is best-effort */
+    }
+    setHistoryLoading(false);
   };
 
-  // Shops in the picked brand that carry a shop number (Franchise ID).
-  // Shops without one can't be imported — the holiday import matches CSV
-  // rows by Franchise ID — so they're excluded and surfaced as a count.
-  const tmplBrandShops = tmplBrand
-    ? allLocations.filter((l) => l.brand === tmplBrand && l.shopId)
-    : [];
-  const tmplBrandNoShop = tmplBrand
-    ? allLocations.filter((l) => l.brand === tmplBrand && !l.shopId).length
-    : 0;
+  const showToast = (msg, isError) => setToast({ msg, isError });
+
+  const brandList = useMemo(() => {
+    const ids = [...new Set(shops.map((s) => s.brand).filter(Boolean))];
+    return ids
+      .map((id) => ({ id, name: getBrandConfig(id).name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [shops]);
+
+  const tmplBrandShops = tmplBrand ? shops.filter((s) => s.brand === tmplBrand && s.gbp_location_id) : [];
+  const tmplBrandNoGbp = tmplBrand ? shops.filter((s) => s.brand === tmplBrand && !s.gbp_location_id).length : 0;
 
   const generateTemplate = () => {
     if (!tmplBrand) { showToast("Pick a brand first", true); return; }
     if (!tmplDate) { showToast("Pick a holiday date", true); return; }
-    if (!tmplClosed && (!tmplOpen || !tmplClose)) {
-      showToast("Enter open and close times, or choose Closed all day", true);
+    if (tmplMode === "hours" && (!tmplOpen || !tmplClose)) {
+      showToast("Enter open and close times", true);
       return;
     }
     if (tmplBrandShops.length === 0) {
-      showToast("No shops with a shop number for that brand", true);
+      showToast("No shops with a GBP mapping for that brand", true);
       return;
     }
-
-    const openVal = tmplClosed ? "CLOSED" : tmplOpen;
-    const closeVal = tmplClosed ? "CLOSED" : tmplClose;
+    const openVal = tmplMode === "closed" ? "CLOSED" : tmplMode === "remove" ? "REMOVE" : tmplOpen;
+    const closeVal = tmplMode === "closed" ? "CLOSED" : tmplMode === "remove" ? "REMOVE" : tmplClose;
     const sorted = [...tmplBrandShops].sort((a, b) =>
-      String(a.shopId).localeCompare(String(b.shopId), undefined, { numeric: true })
+      String(a.shop_id).localeCompare(String(b.shop_id), undefined, { numeric: true })
     );
     const rows = [
       "Franchise ID,Holiday,Holiday Open,Holiday Close",
-      ...sorted.map((l) => `${l.shopId},${tmplDate},${openVal},${closeVal}`),
+      ...sorted.map((s) => `${s.shop_id},${tmplDate},${openVal},${closeVal}`),
     ];
-
     const blob = new Blob([rows.join("\r\n")], { type: "text/csv" });
-    const brandName = (brandList.find((b) => b.id === tmplBrand)?.name || tmplBrand)
-      .replace(/\s+/g, "-")
-      .toLowerCase();
+    const brandName = getBrandConfig(tmplBrand).name.replace(/\s+/g, "-").toLowerCase();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${brandName}-holiday-${tmplDate}.csv`;
+    a.download = `${brandName}-gbp-holiday-${tmplDate}${tmplMode === "remove" ? "-remove" : ""}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
     showToast(`Template generated — ${sorted.length} shops`);
@@ -90,165 +136,127 @@ export default function HolidayImportPage() {
 
   const handleFileSelect = async (file) => {
     if (!file) return;
-    if (!file.name.endsWith(".csv")) { showToast("Please select a CSV file", true); return; }
-
+    if (!file.name.toLowerCase().endsWith(".csv")) { showToast("Please select a CSV file", true); return; }
     setLoading(true);
     setPreview(null);
     setPushResult(null);
     setPushProgress(null);
-
     try {
       const csvData = await file.text();
-
-      // Get locations for matching
-      const locRes = await fetch("/api/semrush/locations");
-      const locData = await locRes.json();
-
-      // Trim to just the fields the server + push route actually use.
-      // The full locations array (~2KB × 5000 shops = ~10MB) exceeds
-      // Vercel's 4.5MB body limit, which returns an HTML error page
-      // and makes the client's res.json() fail with "JSON error line 1".
-      // These 7 fields are the entire consumed surface downstream.
-      const trimmedLocations = (locData.locations || []).map((l) => ({
-        id: l.id,
-        shopId: l.shopId,
-        name: l.name,
-        city: l.city,
-        state: l.state,
-        brand: l.brand,
-        businessHours: l.businessHours,
-      }));
-
-      // Parse and preview (no pushing)
-      const res = await fetch("/api/holiday-import", {
+      const res = await fetch("/api/gbp/holiday-import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ csvData, locations: trimmedLocations }),
+        body: JSON.stringify({ csvData }),
       });
-
-      // Guard against non-JSON responses (e.g. Vercel's HTML error page
-      // when the request body exceeds the 4.5MB platform limit). Reading
-      // as text first + parsing manually gives a clearer error than
-      // "Unexpected token '<' at line 1".
       const rawText = await res.text();
       let result;
       try {
         result = JSON.parse(rawText);
       } catch {
-        showToast(
-          `Server returned non-JSON (HTTP ${res.status}). This usually means the request body was too large. Preview of response: ${rawText.slice(0, 100)}`,
-          true
-        );
+        showToast(`Server returned non-JSON (HTTP ${res.status}): ${rawText.slice(0, 100)}`, true);
         setLoading(false);
         return;
       }
       if (res.ok) {
         setPreview(result);
+        if (result.gbp?.state === "no_credentials" || result.gbp?.state === "not_connected") {
+          showToast(`Google is ${result.gbp.state.replace("_", " ")}. The push will fail until an admin connects Google on the Admin page.`, true);
+        }
       } else {
         showToast(result.error || "Failed to parse CSV", true);
       }
     } catch (error) {
       showToast("Failed to process file: " + error.message, true);
     }
-
     setLoading(false);
   };
 
   const handlePush = async () => {
-    if (!preview?.updates?.length) return;
+    if (!preview?.updates?.length || !canPush) return;
     setPushing(true);
     setStopping(false);
     setPushResult(null);
     cancelRef.current = false;
 
-    const updates = preview.updates;
-    const batchSize = 50;
-    const totalBatches = Math.ceil(updates.length / batchSize);
+    const batchId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const byShop = new Map(preview.updates.map((u) => [String(u.shopId), u]));
+    const chunks = chunkArray(preview.updates.map((u) => String(u.shopId)), BATCH_SIZE);
+    let totalBatches = chunks.length;
 
-    let totalPushed = 0;
-    let totalErrors = 0;
-    let batchesRun = 0;
+    let pushed = 0;
+    let unchanged = 0;
+    let errors = 0;
+    let skipped = 0;
     let stopped = false;
     const allErrors = [];
+    const changedShops = [];
 
-    setPushProgress({ current: 0, total: totalBatches, pushed: 0, errors: 0 });
+    setPushProgress({ current: 0, total: totalBatches, pushed, unchanged, errors, skipped });
 
-    for (let i = 0; i < totalBatches; i++) {
+    for (let i = 0; i < chunks.length; i++) {
       if (cancelRef.current) { stopped = true; break; }
-
-      const batch = updates.slice(i * batchSize, (i + 1) * batchSize);
-
-      setPushProgress({ current: i + 1, total: totalBatches, pushed: totalPushed, errors: totalErrors });
-
-      try {
-        const res = await fetch("/api/holiday-push", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ updates: batch }),
-        });
-
-        const result = await res.json();
-        if (res.ok) {
-          totalPushed += result.pushed || 0;
-          totalErrors += result.pushErrors || 0;
-          if (result.errors) allErrors.push(...result.errors);
-        } else {
-          totalErrors += batch.length;
-          allErrors.push({ locationId: `batch-${i + 1}`, error: result.error || "Request failed" });
+      if (i > 0) {
+        const start = Date.now();
+        while (Date.now() - start < INTER_BATCH_DELAY_MS) {
+          if (cancelRef.current) break;
+          await new Promise((r) => setTimeout(r, 250));
         }
-      } catch (error) {
-        totalErrors += batch.length;
-        allErrors.push({ locationId: `batch-${i + 1}`, error: error.message });
+        if (cancelRef.current) { stopped = true; break; }
       }
 
-      batchesRun = i + 1;
+      setPushProgress({ current: i + 1, total: totalBatches, pushed, unchanged, errors, skipped });
+      const updates = chunks[i].map((id) => ({ shopId: id, holidayHours: byShop.get(id).holidayHours }));
 
-      // Wait 15 seconds between batches (Semrush: 5 bulk req/min). Sliced
-      // into 1s ticks so the Stop button takes effect within ~1s instead
-      // of being stuck for the full 15s.
-      if (i < totalBatches - 1) {
-        for (let w = 0; w < 15; w++) {
-          if (cancelRef.current) break;
-          await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const res = await fetch("/api/gbp/holiday-push", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ batchId, updates }),
+        });
+        const raw = await res.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch { data = null; }
+        if (!data || typeof data !== "object") {
+          const snippet = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+          throw new Error(`Server didn't return a readable answer (HTTP ${res.status}${snippet ? `: ${snippet}` : ""}). Check the history below for what was recorded.`);
+        }
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+        pushed += data.pushed || 0;
+        unchanged += data.unchanged || 0;
+        errors += data.pushErrors || 0;
+        skipped += data.skipped || 0;
+        for (const r of data.results || []) {
+          if (r.state === "SUCCESS") changedShops.push(r.shopId);
+          if (r.state === "FAILED" || r.state === "SKIPPED") {
+            const u = byShop.get(String(r.shopId));
+            allErrors.push({ shopId: r.shopId, state: r.state, where: u ? `${u.street}, ${u.city} ${u.state}` : "", error: r.error || "Unknown error" });
+          }
+        }
+        if (Array.isArray(data.remainingShopIds) && data.remainingShopIds.length > 0) {
+          chunks.splice(i + 1, 0, data.remainingShopIds);
+          totalBatches = chunks.length;
+        }
+      } catch (e) {
+        errors += chunks[i].length;
+        for (const id of chunks[i]) {
+          const u = byShop.get(id);
+          allErrors.push({ shopId: id, state: "FAILED", where: u ? `${u.street}, ${u.city} ${u.state}` : "", error: e.message });
         }
       }
     }
 
-    // Log activity
-    try {
-      await fetch("/api/activity", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "Holiday hours import",
-          location: `${totalPushed} locations updated, ${totalErrors} errors${stopped ? " (stopped early)" : ""}`,
-          brand: "multi-brand",
-          details: `${batchesRun} of ${totalBatches} batches${stopped ? " — stopped by user" : ""}. ${preview.closed} closed, ${preview.specialHours} special hours.`,
-        }),
-      });
-    } catch {}
-
     setPushProgress(null);
-    setPushResult({
-      pushed: totalPushed,
-      pushErrors: totalErrors,
-      batches: batchesRun,
-      totalBatches,
-      stopped,
-      // Keep ALL errors — earlier 20-item slice meant users with high error
-      // counts (e.g. 100 errors) only saw the first 20 with no way to
-      // recover the rest for re-submission. The Copy-CSV and Copy-Shop-IDs
-      // buttons below export whatever's in this array.
-      errors: allErrors.length > 0 ? allErrors : undefined,
-    });
+    setPushResult({ batchId, pushed, unchanged, pushErrors: errors, skipped, stopped, errors: allErrors.length > 0 ? allErrors : undefined });
     setPushing(false);
     setStopping(false);
     showToast(
       stopped
-        ? `Import stopped — ${totalPushed} pushed across ${batchesRun} of ${totalBatches} batches`
-        : `Pushed holiday hours to ${totalPushed} locations`,
-      stopped && totalPushed === 0
+        ? `Stopped — ${pushed} profiles updated before stop`
+        : `Updated ${pushed} GBP profiles${unchanged > 0 ? ` · ${unchanged} already matched` : ""}${errors > 0 ? ` · ${errors} failed` : ""}${skipped > 0 ? ` · ${skipped} skipped` : ""}`,
+      errors > 0
     );
+    fetchHistory();
   };
 
   const handleStop = () => {
@@ -268,27 +276,61 @@ export default function HolidayImportPage() {
     setPushProgress(null);
   };
 
+  const toggleBatchDetail = async (batchId) => {
+    if (expandedBatchId === batchId) { setExpandedBatchId(null); return; }
+    setExpandedBatchId(batchId);
+    if (detailByBatch[batchId]) return;
+    setDetailByBatch((d) => ({ ...d, [batchId]: { loading: true } }));
+    try {
+      const res = await fetch(`/api/gbp/holiday-push?batchId=${encodeURIComponent(batchId)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setDetailByBatch((d) => ({ ...d, [batchId]: { rows: data.rows || [] } }));
+    } catch (e) {
+      setDetailByBatch((d) => ({ ...d, [batchId]: { error: e.message } }));
+    }
+  };
+
+  const downloadBatchCsv = (batchId, rows) => {
+    const esc = (v) => {
+      const s = v == null ? "" : String(v);
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+    };
+    const fmt = (periods) => (Array.isArray(periods) ? periods.map(describePeriod).join("; ") : "");
+    const lines = ["Shop ID,Brand,Outcome,Dates in CSV,Before,After,Error,Recorded at"];
+    for (const r of rows) {
+      lines.push([r.shopId, r.brand, r.state, (r.entries || []).map(describeEntry).join("; "), fmt(r.before), fmt(r.after), r.error, r.pushedAt].map(esc).join(","));
+    }
+    const blob = new Blob(["﻿" + lines.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `gbp-holiday-${batchId}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const inputStyle = { background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd" };
+
   return (
     <>
       {toast && (
         <div className="fixed bottom-6 right-6 z-[60] animate-slide-up px-5 py-3 rounded-lg text-sm font-medium flex items-start gap-3 max-w-lg" style={{ background: toast.isError ? "#2d0a0a" : "#1a2e1a", border: `1px solid ${toast.isError ? "#5c1a1a" : "#2d5a2d"}`, color: toast.isError ? "#f87171" : "#6ee7b7" }}>
           <span className="flex-shrink-0 mt-0.5">{toast.isError ? "✗" : "✓"}</span>
           <span className="flex-1">{toast.msg}</span>
-          <button
-            onClick={() => setToast(null)}
-            aria-label="Dismiss"
-            className="flex-shrink-0 opacity-60 hover:opacity-100 transition-opacity"
-            style={{ background: "transparent", border: "none", color: "inherit", cursor: "pointer", fontSize: "1rem", lineHeight: 1, marginLeft: "0.25rem" }}
-          >
-            ×
-          </button>
+          <button onClick={() => setToast(null)} aria-label="Dismiss" className="flex-shrink-0 opacity-60 hover:opacity-100 transition-opacity" style={{ background: "transparent", border: "none", color: "inherit", cursor: "pointer", fontSize: "1rem", lineHeight: 1, marginLeft: "0.25rem" }}>×</button>
         </div>
       )}
 
       <div className="flex flex-wrap justify-between items-center gap-3 mb-5">
         <div>
           <h2 className="text-lg font-bold text-white">Holiday Hours Import</h2>
-          <p className="text-xs mt-0.5" style={{ color: "#666" }}>Upload a CSV to bulk-update holiday hours across locations</p>
+          <p className="text-xs mt-0.5" style={{ color: "#666" }}>
+            Upload a CSV to set or remove holiday hours on every matching Google Business Profile.
+          </p>
         </div>
         {(preview || pushResult) && !pushing && (
           <button onClick={reset} className="px-3 py-1.5 rounded-md text-xs font-semibold" style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#aaa" }}>
@@ -296,6 +338,12 @@ export default function HolidayImportPage() {
           </button>
         )}
       </div>
+
+      {!canPush && (
+        <div className="rounded-xl p-4 mb-5" style={{ background: "#2d1b0020", border: "1px solid #8b6b2040" }}>
+          <div className="text-xs" style={{ color: "#fbbf24" }}>Only admins and managers can push holiday hours to Google. You can still preview a CSV and view history.</div>
+        </div>
+      )}
 
       {/* Upload area */}
       {!preview && !pushResult && (
@@ -311,161 +359,127 @@ export default function HolidayImportPage() {
           {loading ? (
             <div>
               <div className="text-lg mb-2" style={{ color: "#93c5fd" }}>Processing...</div>
-              <p className="text-xs" style={{ color: "#666" }}>Parsing CSV and matching shop IDs to Semrush locations</p>
+              <p className="text-xs" style={{ color: "#666" }}>Parsing CSV and matching shop IDs to Google Business Profiles</p>
             </div>
           ) : (
             <div>
-              <div className="text-3xl mb-3">📅</div>
+              <div className="text-3xl mb-3">🗓</div>
               <div className="text-sm font-semibold text-white mb-1">Upload Holiday Hours CSV</div>
               <p className="text-xs" style={{ color: "#666" }}>Drag and drop your CSV here, or click to browse</p>
-              <p className="text-[10px] mt-2" style={{ color: "#555" }}>Expected columns: Franchise ID, Holiday (date), Holiday Open, Holiday Close</p>
+              <p className="text-[10px] mt-2" style={{ color: "#555" }}>Columns: Franchise ID, Holiday (date), Holiday Open, Holiday Close. Use REMOVE in Open/Close to delete a date.</p>
             </div>
           )}
         </div>
       )}
 
-      {/* Template generator — pre-fills a CSV with every shop of a brand for
-          a chosen date, so the user doesn't have to assemble shop IDs by hand. */}
+      {/* Template generator */}
       {!preview && !pushResult && (
         <div className="rounded-xl p-5 mb-5" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
           <h4 className="text-sm font-semibold text-white mb-1">Generate a template</h4>
           <p className="text-[11px] mb-4" style={{ color: "#666" }}>
-            Build a ready-to-upload CSV with every shop in a brand for one date. Edit it after download if you need per-shop variations.
+            Build a ready-to-upload CSV with every GBP-mapped shop in a brand for one date. Pick &ldquo;Remove this date&rdquo; to take a wrong holiday off every profile.
           </p>
-
           <div className="flex flex-wrap gap-3 items-end">
             <div>
               <label className="block text-[10px] font-semibold uppercase tracking-wider mb-1" style={{ color: "#777" }}>Brand</label>
-              <select
-                value={tmplBrand}
-                onChange={(e) => setTmplBrand(e.target.value)}
-                className="px-3 py-2 rounded-md text-xs"
-                style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd", minWidth: "180px" }}
-              >
+              <select value={tmplBrand} onChange={(e) => setTmplBrand(e.target.value)} className="px-3 py-2 rounded-md text-xs" style={{ ...inputStyle, minWidth: "180px" }}>
                 <option value="">Select a brand…</option>
-                {brandList.map((b) => (
-                  <option key={b.id} value={b.id}>{b.name}</option>
-                ))}
+                {brandList.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
               </select>
             </div>
-
             <div>
               <label className="block text-[10px] font-semibold uppercase tracking-wider mb-1" style={{ color: "#777" }}>Holiday date</label>
-              <input
-                type="date"
-                value={tmplDate}
-                onChange={(e) => setTmplDate(e.target.value)}
-                className="px-3 py-2 rounded-md text-xs"
-                style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd" }}
-              />
+              <input type="date" value={tmplDate} onChange={(e) => setTmplDate(e.target.value)} className="px-3 py-2 rounded-md text-xs" style={inputStyle} />
             </div>
-
             <div>
               <label className="block text-[10px] font-semibold uppercase tracking-wider mb-1" style={{ color: "#777" }}>Hours</label>
               <div className="flex items-center gap-2">
-                <label className="flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: "#ccc" }}>
-                  <input type="checkbox" checked={tmplClosed} onChange={(e) => setTmplClosed(e.target.checked)} style={{ accentColor: "#93c5fd" }} />
-                  Closed all day
-                </label>
-                {!tmplClosed && (
+                <select value={tmplMode} onChange={(e) => setTmplMode(e.target.value)} className="px-3 py-2 rounded-md text-xs" style={inputStyle}>
+                  <option value="closed">Closed all day</option>
+                  <option value="hours">Open with special hours</option>
+                  <option value="remove">Remove this date</option>
+                </select>
+                {tmplMode === "hours" && (
                   <div className="flex items-center gap-1.5">
-                    <input
-                      type="time"
-                      value={tmplOpen}
-                      onChange={(e) => setTmplOpen(e.target.value)}
-                      className="px-2 py-1.5 rounded text-xs font-mono"
-                      style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd" }}
-                    />
+                    <input type="time" value={tmplOpen} onChange={(e) => setTmplOpen(e.target.value)} className="px-2 py-1.5 rounded text-xs font-mono" style={inputStyle} />
                     <span className="text-[11px]" style={{ color: "#555" }}>to</span>
-                    <input
-                      type="time"
-                      value={tmplClose}
-                      onChange={(e) => setTmplClose(e.target.value)}
-                      className="px-2 py-1.5 rounded text-xs font-mono"
-                      style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#ddd" }}
-                    />
+                    <input type="time" value={tmplClose} onChange={(e) => setTmplClose(e.target.value)} className="px-2 py-1.5 rounded text-xs font-mono" style={inputStyle} />
                   </div>
                 )}
               </div>
             </div>
-
             <button
               onClick={generateTemplate}
               disabled={!tmplBrand || !tmplDate || tmplBrandShops.length === 0}
               className="px-4 py-2 rounded-md text-xs font-semibold text-white"
-              style={{
-                background: "#E31837",
-                opacity: !tmplBrand || !tmplDate || tmplBrandShops.length === 0 ? 0.5 : 1,
-              }}
+              style={{ background: "#E31837", opacity: !tmplBrand || !tmplDate || tmplBrandShops.length === 0 ? 0.5 : 1 }}
             >
               Download CSV
             </button>
           </div>
-
           {tmplBrand && (
             <p className="text-[11px] mt-3" style={{ color: "#888" }}>
               {tmplBrandShops.length} shop{tmplBrandShops.length === 1 ? "" : "s"} will be included.
-              {tmplBrandNoShop > 0 && (
-                <span style={{ color: "#fbbf24" }}>
-                  {" "}{tmplBrandNoShop} excluded (no shop number — can&apos;t be matched on import).
-                </span>
+              {tmplBrandNoGbp > 0 && (
+                <span style={{ color: "#fbbf24" }}> {tmplBrandNoGbp} excluded (no GBP mapping — run the mapping sync on the Admin page).</span>
               )}
             </p>
           )}
         </div>
       )}
 
-      {/* Live progress during push */}
+      {/* Live progress */}
       {pushProgress && (
         <div className="rounded-xl p-5 mb-5" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
           <div className="flex justify-between items-center mb-3">
-            <h4 className="text-sm font-semibold text-white">
-              {stopping ? "Stopping after this batch…" : "Pushing to Semrush..."}
-            </h4>
+            <h4 className="text-sm font-semibold text-white">{stopping ? "Stopping after this batch…" : "Updating Google Business Profiles..."}</h4>
             <div className="flex items-center gap-3">
-              <span className="text-xs font-mono" style={{ color: "#93c5fd" }}>
-                Batch {pushProgress.current} of {pushProgress.total}
-              </span>
+              <span className="text-xs font-mono" style={{ color: "#93c5fd" }}>Batch {pushProgress.current} of {pushProgress.total}</span>
               <button
                 onClick={handleStop}
                 disabled={stopping}
                 className="px-3 py-1 rounded-md text-[11px] font-semibold"
-                style={{
-                  background: stopping ? "#1c1c1f" : "#2d0a0a",
-                  border: `1px solid ${stopping ? "#2a2a2e" : "#5c1a1a"}`,
-                  color: stopping ? "#666" : "#f87171",
-                  cursor: stopping ? "default" : "pointer",
-                }}
+                style={{ background: stopping ? "#1c1c1f" : "#2d0a0a", border: `1px solid ${stopping ? "#2a2a2e" : "#5c1a1a"}`, color: stopping ? "#666" : "#f87171", cursor: stopping ? "default" : "pointer" }}
               >
                 {stopping ? "Stopping…" : "Stop"}
               </button>
             </div>
           </div>
-          {/* Progress bar */}
           <div className="w-full h-2 rounded-full mb-3" style={{ background: "#1c1c1f" }}>
-            <div
-              className="h-2 rounded-full transition-all duration-500"
-              style={{ background: "#93c5fd", width: `${(pushProgress.current / pushProgress.total) * 100}%` }}
-            />
+            <div className="h-2 rounded-full transition-all duration-500" style={{ background: "#93c5fd", width: `${(pushProgress.current / Math.max(1, pushProgress.total)) * 100}%` }} />
           </div>
-          <div className="flex gap-6 text-xs" style={{ color: "#888" }}>
-            <span>Pushed: <strong style={{ color: "#34d399" }}>{pushProgress.pushed}</strong></span>
+          <div className="flex flex-wrap gap-6 text-xs" style={{ color: "#888" }}>
+            <span>Updated: <strong style={{ color: "#34d399" }}>{pushProgress.pushed}</strong></span>
+            <span>Already matched: <strong style={{ color: "#aaa" }}>{pushProgress.unchanged}</strong></span>
             <span>Errors: <strong style={{ color: pushProgress.errors > 0 ? "#f87171" : "#34d399" }}>{pushProgress.errors}</strong></span>
-            <span>Remaining: <strong style={{ color: "#aaa" }}>{pushProgress.total - pushProgress.current} batches</strong></span>
-            <span style={{ color: "#555" }}>~{(pushProgress.total - pushProgress.current) * 15}s left</span>
+            <span>Skipped: <strong style={{ color: pushProgress.skipped > 0 ? "#fbbf24" : "#aaa" }}>{pushProgress.skipped}</strong></span>
+            <span style={{ color: "#555" }}>Each batch of {BATCH_SIZE} takes about a minute. Keep this tab open.</span>
           </div>
         </div>
       )}
 
-      {/* Preview results */}
+      {/* Preview */}
       {preview && !pushResult && !pushing && (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
             {[
               { label: "CSV Rows", value: preview.total, color: "#e8e8e8" },
-              { label: "Matched to Semrush", value: preview.matched, color: "#34d399" },
-              { label: "Unmatched", value: preview.unmatched, color: preview.unmatched > 0 ? "#fbbf24" : "#34d399" },
+              { label: "Matched to GBP", value: preview.matched, color: "#34d399" },
+              { label: "Unknown Shop ID", value: preview.unmatched, color: preview.unmatched > 0 ? "#fbbf24" : "#34d399" },
+              { label: "No GBP Mapping", value: preview.noGbp, color: preview.noGbp > 0 ? "#fbbf24" : "#34d399" },
+            ].map((stat) => (
+              <div key={stat.label} className="px-4 py-3 rounded-lg" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
+                <div className="text-[11px] font-semibold" style={{ color: "#888" }}>{stat.label}</div>
+                <div className="text-2xl font-bold mt-0.5" style={{ color: stat.color }}>{stat.value}</div>
+              </div>
+            ))}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
+            {[
               { label: "Closed", value: preview.closed, color: "#f87171" },
+              { label: "Special Hours", value: preview.specialHours, color: "#93c5fd" },
+              { label: "Removals", value: preview.removals, color: "#fbbf24" },
+              { label: "Profiles to Update", value: preview.updates?.length || 0, color: "#34d399" },
             ].map((stat) => (
               <div key={stat.label} className="px-4 py-3 rounded-lg" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
                 <div className="text-[11px] font-semibold" style={{ color: "#888" }}>{stat.label}</div>
@@ -474,93 +488,80 @@ export default function HolidayImportPage() {
             ))}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-5">
-            <div className="px-4 py-3 rounded-lg" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
-              <div className="text-[11px] font-semibold" style={{ color: "#888" }}>Special Hours</div>
-              <div className="text-2xl font-bold mt-0.5" style={{ color: "#93c5fd" }}>{preview.specialHours}</div>
-            </div>
-            <div className="px-4 py-3 rounded-lg" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
-              <div className="text-[11px] font-semibold" style={{ color: "#888" }}>Second Holiday</div>
-              <div className="text-2xl font-bold mt-0.5" style={{ color: "#a78bfa" }}>{preview.holiday2Count}</div>
-            </div>
-            <div className="px-4 py-3 rounded-lg" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
-              <div className="text-[11px] font-semibold" style={{ color: "#888" }}>Updates to Push</div>
-              <div className="text-2xl font-bold mt-0.5" style={{ color: "#34d399" }}>{preview.updates?.length || 0}</div>
-            </div>
-          </div>
-
-          {/* Unmatched warning */}
           {preview.unmatched > 0 && (
             <div className="rounded-xl p-4 mb-5" style={{ background: "#2d1b0020", border: "1px solid #8b6b2040" }}>
-              <div className="text-xs font-semibold mb-1" style={{ color: "#fbbf24" }}>
-                {preview.unmatched} shops could not be matched to Semrush locations
-              </div>
+              <div className="text-xs font-semibold mb-1" style={{ color: "#fbbf24" }}>{preview.unmatched} shop IDs are not in the Shop Numbers database</div>
               <div className="text-[10px] font-mono" style={{ color: "#888" }}>{(preview.unmatchedIds || []).join(", ")}</div>
-              <p className="text-[10px] mt-1.5" style={{ color: "#666" }}>
-                These shop IDs don't exist in the Shop Numbers database or aren't linked to a Semrush location.
-              </p>
+            </div>
+          )}
+          {preview.noGbp > 0 && (
+            <div className="rounded-xl p-4 mb-5" style={{ background: "#2d1b0020", border: "1px solid #8b6b2040" }}>
+              <div className="text-xs font-semibold mb-1" style={{ color: "#fbbf24" }}>{preview.noGbp} shops have no Google Business Profile mapping</div>
+              <div className="text-[10px] font-mono" style={{ color: "#888" }}>{(preview.noGbpIds || []).join(", ")}</div>
+              <p className="text-[10px] mt-1.5" style={{ color: "#666" }}>Run the GBP mapping sync on the Admin page, then re-upload to include them.</p>
             </div>
           )}
 
-          {/* Preview table */}
           <div className="rounded-xl overflow-hidden mb-5" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
             <div className="px-4 py-3" style={{ borderBottom: "1px solid #1e1e22" }}>
               <h4 className="text-xs font-bold uppercase tracking-wider" style={{ color: "#aaa" }}>Preview — First 20 Updates</h4>
             </div>
-            {(preview.preview || []).map((update, i) => (
+            {(preview.preview || []).map((u, i) => (
               <div key={i} className="px-4 py-3 flex items-center gap-4" style={{ borderBottom: "1px solid #1a1a1d", background: i % 2 === 0 ? "#151517" : "#131315" }}>
-                <span className="text-xs font-mono font-semibold w-16" style={{ color: "#93c5fd" }}>#{update.shopId}</span>
-                <span className="text-xs text-white truncate flex-1">{update.locationName}</span>
-                <span className="text-[11px]" style={{ color: "#888" }}>{update.city}, {update.state}</span>
-                <div className="flex gap-1.5">
-                  {update.holidayHours.map((hh, j) => (
-                    <span key={j} className="text-[10px] font-semibold px-2 py-0.5 rounded" style={{
-                      background: hh.type === "CLOSED" ? "#2d0a0a20" : "#0d281820",
-                      color: hh.type === "CLOSED" ? "#f87171" : "#34d399",
-                      border: `1px solid ${hh.type === "CLOSED" ? "#5c1a1a40" : "#2d5a2d40"}`,
-                    }}>
-                      {hh.day}: {hh.type === "CLOSED" ? "Closed" : `${hh.times[0].from}–${hh.times[0].to}`}
-                    </span>
-                  ))}
+                <span className="text-xs font-mono font-semibold w-16" style={{ color: "#93c5fd" }}>#{u.shopId}</span>
+                <span className="text-xs text-white truncate flex-1">{u.street}</span>
+                <span className="text-[11px]" style={{ color: "#888" }}>{u.city}, {u.state}</span>
+                <div className="flex gap-1.5 flex-wrap justify-end">
+                  {u.holidayHours.map((hh, j) => {
+                    const c = entryColors(hh.type);
+                    return (
+                      <span key={j} className="text-[10px] font-semibold px-2 py-0.5 rounded" style={{ background: c.bg, color: c.fg, border: `1px solid ${c.border}` }}>
+                        {describeEntry(hh)}
+                      </span>
+                    );
+                  })}
                 </div>
               </div>
             ))}
           </div>
 
-          {/* Push button */}
-          <div className="flex items-center justify-between p-5 rounded-xl" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
+          <div className="flex items-center justify-between gap-4 p-5 rounded-xl" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
             <div>
-              <div className="text-sm font-semibold text-white">Ready to push {preview.updates?.length || 0} holiday hour updates</div>
+              <div className="text-sm font-semibold text-white">Ready to update {preview.updates?.length || 0} Google Business Profiles</div>
               <p className="text-[10px] mt-0.5" style={{ color: "#666" }}>
-                Batches of 50 with 15s delays. {Math.ceil((preview.updates?.length || 0) / 50)} batches, ~{Math.ceil(Math.ceil((preview.updates?.length || 0) / 50) * 15 / 60)} minutes. Keep this tab open.
+                Only the dates in the CSV change on each profile; other holiday dates stay as they are. Batches of {BATCH_SIZE}, about a minute each —
+                roughly {Math.max(1, Math.ceil((preview.updates?.length || 0) / BATCH_SIZE))} minute{Math.ceil((preview.updates?.length || 0) / BATCH_SIZE) === 1 ? "" : "s"}. Keep this tab open.
               </p>
             </div>
-            <button onClick={handlePush} disabled={pushing || (preview.updates?.length || 0) === 0} className="px-6 py-2.5 rounded-md text-sm font-semibold text-white" style={{ background: "#E31837", opacity: pushing ? 0.6 : 1 }}>
-              Push to Semrush
+            <button
+              onClick={handlePush}
+              disabled={!canPush || pushing || (preview.updates?.length || 0) === 0}
+              className="px-6 py-2.5 rounded-md text-sm font-semibold text-white flex-shrink-0"
+              style={{ background: "#E31837", opacity: !canPush || pushing || (preview.updates?.length || 0) === 0 ? 0.5 : 1 }}
+            >
+              Push to Google
             </button>
           </div>
         </>
       )}
 
-      {/* Push results */}
+      {/* Results */}
       {pushResult && (
         <div className="space-y-5">
           {pushResult.stopped && (
             <div className="rounded-xl p-4" style={{ background: "#2d1b0020", border: "1px solid #8b6b2040" }}>
-              <div className="text-xs font-semibold" style={{ color: "#fbbf24" }}>
-                Import stopped — ran {pushResult.batches} of {pushResult.totalBatches} batches
-              </div>
+              <div className="text-xs font-semibold" style={{ color: "#fbbf24" }}>Import stopped early</div>
               <p className="text-[10px] mt-1" style={{ color: "#888" }}>
-                The remaining {pushResult.totalBatches - pushResult.batches} batch(es) were not sent. Re-upload the CSV to resume; already-pushed locations will simply be re-sent (idempotent).
+                Re-upload the CSV to finish. Profiles that already match the CSV are reported as &ldquo;already matched&rdquo; and not written again.
               </p>
             </div>
           )}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {[
-              { label: "Pushed Successfully", value: pushResult.pushed, color: "#34d399" },
-              { label: "Push Errors", value: pushResult.pushErrors, color: pushResult.pushErrors > 0 ? "#f87171" : "#34d399" },
-              { label: "Batches Sent", value: pushResult.batches, color: "#93c5fd" },
-              { label: "Unmatched", value: preview?.unmatched || 0, color: "#fbbf24" },
+              { label: "Profiles Updated", value: pushResult.pushed, color: "#34d399" },
+              { label: "Already Matched", value: pushResult.unchanged, color: "#aaa" },
+              { label: "Errors", value: pushResult.pushErrors, color: pushResult.pushErrors > 0 ? "#f87171" : "#34d399" },
+              { label: "Skipped", value: pushResult.skipped, color: pushResult.skipped > 0 ? "#fbbf24" : "#aaa" },
             ].map((stat) => (
               <div key={stat.label} className="px-4 py-3 rounded-lg" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
                 <div className="text-[11px] font-semibold" style={{ color: "#888" }}>{stat.label}</div>
@@ -572,14 +573,11 @@ export default function HolidayImportPage() {
           {pushResult.errors && pushResult.errors.length > 0 && (
             <div className="rounded-xl p-4" style={{ background: "#2d0a0a20", border: "1px solid #5c1a1a40" }}>
               <div className="flex justify-between items-center mb-3">
-                <h4 className="text-xs font-bold" style={{ color: "#f87171" }}>
-                  {pushResult.errors.length} Failed Updates
-                </h4>
+                <h4 className="text-xs font-bold" style={{ color: "#f87171" }}>{pushResult.errors.length} shops not updated</h4>
                 <div className="flex gap-2">
                   <button
                     onClick={() => {
-                      const csv = "Shop ID,Location Name,Error\n" +
-                        pushResult.errors.map((e) => `${e.shopId},"${e.locationName || ""}","${e.error}"`).join("\n");
+                      const csv = "Shop ID,Outcome,Address,Error\n" + pushResult.errors.map((e) => `${e.shopId},${e.state},"${e.where || ""}","${String(e.error).replace(/"/g, '""')}"`).join("\n");
                       navigator.clipboard.writeText(csv);
                       showToast("Error list copied to clipboard as CSV");
                     }}
@@ -590,8 +588,7 @@ export default function HolidayImportPage() {
                   </button>
                   <button
                     onClick={() => {
-                      const ids = pushResult.errors.map((e) => e.shopId).join(", ");
-                      navigator.clipboard.writeText(ids);
+                      navigator.clipboard.writeText(pushResult.errors.map((e) => e.shopId).join(", "));
                       showToast("Shop IDs copied to clipboard");
                     }}
                     className="px-2.5 py-1 rounded text-[10px] font-semibold"
@@ -605,8 +602,8 @@ export default function HolidayImportPage() {
                 {pushResult.errors.map((err, i) => (
                   <div key={i} className="text-[11px] py-1 flex items-start gap-3" style={{ borderBottom: i < pushResult.errors.length - 1 ? "1px solid #5c1a1a15" : "none" }}>
                     <span className="font-mono font-semibold flex-shrink-0 w-16" style={{ color: "#93c5fd" }}>#{err.shopId}</span>
-                    <span className="flex-1 truncate" style={{ color: "#999" }}>{err.locationName}</span>
-                    <span style={{ color: "#f87171" }}>{err.error}</span>
+                    <span className="flex-1 truncate" style={{ color: "#999" }}>{err.where}</span>
+                    <span style={{ color: err.state === "SKIPPED" ? "#fbbf24" : "#f87171" }}>{err.error}</span>
                   </div>
                 ))}
               </div>
@@ -615,21 +612,84 @@ export default function HolidayImportPage() {
 
           <div className="p-4 rounded-xl" style={{ background: "#0d281830", border: "1px solid #2d5a2d40" }}>
             <p className="text-xs" style={{ color: "#34d399" }}>
-              Holiday hours have been pushed to Semrush. Changes will propagate to directories within 24–72 hours.
+              Holiday hours were written straight to Google Business Profile. They usually show on Google within minutes.
             </p>
           </div>
         </div>
       )}
 
-      {/* Help text */}
+      {/* History */}
+      <div className="mt-5 rounded-xl overflow-hidden" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
+        <div className="px-4 py-3 flex justify-between items-center" style={{ borderBottom: "1px solid #1e1e22" }}>
+          <h4 className="text-xs font-bold uppercase tracking-wider" style={{ color: "#aaa" }}>Recent GBP holiday imports</h4>
+          <button onClick={fetchHistory} className="text-[10px]" style={{ color: "#666" }}>{historyLoading ? "Loading…" : "Refresh"}</button>
+        </div>
+        {history.length === 0 ? (
+          <div className="px-4 py-6 text-center text-xs" style={{ color: "#555" }}>{historyLoading ? "Loading…" : "No imports yet."}</div>
+        ) : (
+          <div>
+            {history.map((h) => {
+              const expanded = expandedBatchId === h.batch_id;
+              const detail = detailByBatch[h.batch_id];
+              return (
+                <div key={h.batch_id} style={{ borderBottom: "1px solid #1a1a1d" }}>
+                  <div className="px-4 py-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs cursor-pointer" onClick={() => toggleBatchDetail(h.batch_id)}>
+                    <span style={{ color: "#888" }}>{h.pushed_at ? new Date(h.pushed_at).toLocaleString() : ""}</span>
+                    <span className="font-semibold text-white">{h.brand ? getBrandConfig(h.brand).name : "—"}</span>
+                    <span className="font-mono" style={{ color: "#93c5fd" }}>{(h.dates || []).join(", ")}</span>
+                    <span style={{ color: "#555" }}>by {h.pushed_by || "—"}</span>
+                    <span className="ml-auto flex gap-3">
+                      <span style={{ color: "#34d399" }}>{h.succeeded} updated</span>
+                      {h.unchanged > 0 && <span style={{ color: "#aaa" }}>{h.unchanged} matched</span>}
+                      {h.failed > 0 && <span style={{ color: "#f87171" }}>{h.failed} failed</span>}
+                      {h.skipped > 0 && <span style={{ color: "#fbbf24" }}>{h.skipped} skipped</span>}
+                      <span style={{ color: "#555" }}>{expanded ? "▴" : "▾"}</span>
+                    </span>
+                  </div>
+                  {expanded && (
+                    <div className="px-4 pb-4 text-[11px]">
+                      {detail?.loading && <div style={{ color: "#666" }}>Loading…</div>}
+                      {detail?.error && <div style={{ color: "#f87171" }}>Couldn&apos;t load: {detail.error}</div>}
+                      {detail?.rows && (
+                        <>
+                          <div className="flex justify-between items-center mb-2">
+                            <span style={{ color: "#888" }}>{detail.rows.length} shops. Before/after are the full special-hours lists Google held, so a bad import can be undone from this file.</span>
+                            <button onClick={() => downloadBatchCsv(h.batch_id, detail.rows)} className="px-2 py-1 rounded text-[10px] font-semibold" style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#93c5fd" }}>
+                              Download CSV
+                            </button>
+                          </div>
+                          <div className="max-h-64 overflow-y-auto space-y-0.5">
+                            {detail.rows.map((r) => (
+                              <div key={r.shopId} className="grid grid-cols-12 gap-2 text-[10px]" style={{ color: "#aaa" }}>
+                                <div className="col-span-1 font-mono" style={{ color: "#ddd" }}>{r.shopId}</div>
+                                <div className="col-span-2" style={{ color: r.state === "SUCCESS" ? "#34d399" : r.state === "FAILED" ? "#f87171" : r.state === "SKIPPED" ? "#fbbf24" : "#aaa" }}>{r.state}</div>
+                                <div className="col-span-9 truncate" title={r.error || (Array.isArray(r.after) ? r.after.map(describePeriod).join("; ") : "")}>
+                                  {r.error || (Array.isArray(r.after) ? (r.after.length ? r.after.map(describePeriod).join("; ") : "No special hours") : "")}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Help */}
       <div className="mt-5 p-4 rounded-lg" style={{ background: "#1a1a1d", border: "1px solid #222" }}>
         <h4 className="text-xs font-bold mb-2" style={{ color: "#aaa" }}>CSV Format</h4>
         <div className="text-xs leading-relaxed space-y-1" style={{ color: "#777" }}>
-          <p><strong style={{ color: "#aaa" }}>Required:</strong> Franchise ID (shop number), Holiday (date like 4/5/2026), Holiday Open, Holiday Close</p>
-          <p><strong style={{ color: "#aaa" }}>Optional:</strong> Holiday 2, Holiday Open 2, Holiday Close 2 (for a second holiday date in the same row)</p>
-          <p><strong style={{ color: "#aaa" }}>Multiple holidays per shop:</strong> repeat the Franchise ID across as many rows as you need. All a shop&apos;s holidays across rows are merged into a single push.</p>
-          <p><strong style={{ color: "#aaa" }}>Closed:</strong> Set Holiday Open and Holiday Close to &ldquo;Close&rdquo; or &ldquo;CLOSED&rdquo;</p>
-          <p><strong style={{ color: "#aaa" }}>Special hours:</strong> Use time format like &ldquo;9:00:00 AM&rdquo; or &ldquo;5:00:00 PM&rdquo;</p>
+          <p><strong style={{ color: "#aaa" }}>Required:</strong> Franchise ID (shop number), Holiday (date like 11/26/2026), Holiday Open, Holiday Close</p>
+          <p><strong style={{ color: "#aaa" }}>Optional:</strong> Holiday 2, Holiday Open 2, Holiday Close 2 (a second date in the same row). Repeat the Franchise ID across rows for more dates.</p>
+          <p><strong style={{ color: "#aaa" }}>Closed:</strong> set Holiday Open and Holiday Close to &ldquo;CLOSED&rdquo;</p>
+          <p><strong style={{ color: "#aaa" }}>Remove a date:</strong> set Holiday Open and Holiday Close to &ldquo;REMOVE&rdquo; — the date is deleted from the profile&apos;s special hours</p>
+          <p><strong style={{ color: "#aaa" }}>Special hours:</strong> times like &ldquo;9:00:00 AM&rdquo; or &ldquo;17:00&rdquo;</p>
+          <p><strong style={{ color: "#aaa" }}>What changes:</strong> only the dates listed. Each profile&apos;s other holiday dates are left exactly as Google has them.</p>
         </div>
       </div>
     </>
