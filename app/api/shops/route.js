@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { verifyToken } from "@/lib/auth";
 import {
   getShopNumbers,
-  getShopNumberMap,
   importShopNumbers,
   bulkMatchShops,
   clearShopNumbers,
@@ -54,8 +53,7 @@ export async function GET(request) {
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const shops = await getShopNumbers();
-  const { bySemrushId } = await getShopNumberMap();
-  const matched = shops.filter((s) => s.semrush_location_id).length;
+  const matched = shops.filter((s) => s.gbp_location_id).length;
   const unmatched = shops.length - matched;
 
   return NextResponse.json({ shops, total: shops.length, matched, unmatched });
@@ -162,10 +160,15 @@ export async function DELETE(request) {
 }
 
 /**
- * Auto-match shop numbers to Semrush locations using multiple strategies:
- * 1. Shop ID in Semrush website URL (strongest signal)
- * 2. Normalized phone number match + brand
- * 3. Normalized street address + city + brand
+ * Auto-match shop numbers to Google Business Profiles using multiple
+ * strategies, strongest first:
+ * 0. Google's own store code equals the shop ID
+ * 1. Shop ID in the profile's website URL
+ * 2. Normalized phone number match
+ * 3. Normalized street address + city
+ *
+ * `locations` is the app-shape list from /api/locations (the client trims
+ * it to id, gbpName, accountName, storeCode, website, phone, address, city).
  */
 async function autoMatchShops(shops, locations) {
   const matches = [];
@@ -174,8 +177,13 @@ async function autoMatchShops(shops, locations) {
   for (const shop of shops) {
     let bestMatch = null;
 
+    // Strategy 0: Google store code set to the shop ID
+    if (shop.shop_id) {
+      bestMatch = locations.find((loc) => loc.storeCode && String(loc.storeCode).trim().toLowerCase() === shop.shop_id.toLowerCase()) || null;
+    }
+
     // Strategy 1: Check if shop ID appears in any location's website URL
-    for (const loc of locations) {
+    for (const loc of bestMatch ? [] : locations) {
       const url = (loc.website || loc.websiteRaw || "").toLowerCase();
       if (url && shop.shop_id && url.includes(shop.shop_id.toLowerCase())) {
         bestMatch = loc;
@@ -212,7 +220,11 @@ async function autoMatchShops(shops, locations) {
     }
 
     if (bestMatch) {
-      matches.push({ shopId: shop.shop_id, semrushLocationId: bestMatch.id });
+      matches.push({
+        shopId: shop.shop_id,
+        gbpLocationId: bestMatch.gbpName || `locations/${bestMatch.id}`,
+        gbpAccountId: bestMatch.accountName || null,
+      });
     } else {
       unmatched.push(shop.shop_id);
     }

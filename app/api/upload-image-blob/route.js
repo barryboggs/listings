@@ -3,10 +3,9 @@ import { verifyToken } from "@/lib/auth";
 import { put } from "@vercel/blob";
 import sharp from "sharp";
 
-// Resize images down so Semrush's image endpoint reliably accepts the
-// payload. We hit a pattern where ~1.4MB images caused most batched
-// pushes to silently return 400 "Invalid request" despite the image
-// landing on Semrush. Smaller payloads stop tripping it.
+// Resize images down before handing Google the URL. Google wants photos
+// of at least 250x250 px and under 5 MB; 1200 px on the long edge keeps
+// files well under that while staying sharp on Maps.
 const RESIZE_MAX_EDGE_PX = 1200;
 const JPEG_QUALITY = 85;
 
@@ -16,8 +15,8 @@ const JPEG_QUALITY = 85;
  * Receives a single image file via multipart/form-data (field name "file"),
  * uploads it to Vercel Blob, returns the public URL. The /dashboard/listings-photos
  * page calls this once per bulk-push operation: upload the brand asset
- * once, then re-use its URL for every shop's individual Semrush push
- * (which the server base64-encodes from the same URL).
+ * once, then re-use its public URL for every shop's Google media create
+ * (Google fetches the bytes from that URL itself).
  *
  * Requires BLOB_READ_WRITE_TOKEN in env (Vercel auto-injects when a Blob
  * store is configured for the project). Without it, this returns 503 and
@@ -49,8 +48,7 @@ export async function POST(request) {
     return NextResponse.json({ error: "file field is required and must be a binary upload" }, { status: 400 });
   }
 
-  // Reject ridiculous sizes early. Semrush's image endpoint hasn't
-  // documented a max but a sane upper bound prevents accidental
+  // Reject ridiculous sizes early — a sane upper bound prevents accidental
   // 50MB uploads from chewing through Blob storage.
   const MAX_BYTES = 10 * 1024 * 1024; // 10 MB
   if (file.size > MAX_BYTES) {

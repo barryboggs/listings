@@ -381,8 +381,8 @@ function resolvePerShopUrls(post, shop, topicType) {
 
 /**
  * Replace a shop's URL query string with a UTM suffix. Any existing
- * query params on shopWebsite (e.g. utm_source baked in from the
- * Semrush marketing feed) get stripped before the suffix is appended
+ * query params on shopWebsite (e.g. a utm_source baked into the shop
+ * table's website column) get stripped before the suffix is appended
  * so the shop's post ends up with EXACTLY the UTM the admin entered —
  * no doubled/conflicting params that break campaign attribution.
  *

@@ -13,24 +13,25 @@ export default function ApiStatusPage() {
   // Database Storage section is admin/manager only — editors and viewers
   // don't manage storage and shouldn't see the Initialize/Reset control.
   const canSeeDbSection = currentUser?.role === "admin" || currentUser?.role === "manager";
+  const isAdmin = currentUser?.role === "admin";
 
   useEffect(() => {
-    fetch("/api/semrush/token")
-      .then((res) => res.json())
-      .then((data) => { setApiStatus(data); setLastPing("Just now"); })
-      .catch(() => {
-        setApiStatus({ oldApi: { state: "failing" }, richApi: { state: "failing" }, mode: "error" });
-        setLastPing("Failed");
-      });
+    const poll = () =>
+      fetch("/api/gbp/status")
+        .then((res) => res.json())
+        .then((data) => { setApiStatus(data); setLastPing("Just now"); })
+        .catch(() => {
+          setApiStatus({ gbp: { state: "failing", lastErrorMessage: "Status check failed" }, mode: "error" });
+          setLastPing("Failed");
+        });
+    poll();
 
     fetch("/api/db")
       .then((res) => res.json())
       .then((data) => setDbStatus(data))
       .catch(() => setDbStatus({ hasPostgres: false, mode: "memory" }));
 
-    const interval = setInterval(() => {
-      fetch("/api/semrush/token").then((res) => res.json()).then((data) => { setApiStatus(data); setLastPing("Just now"); });
-    }, 60000);
+    const interval = setInterval(poll, 60000);
     return () => clearInterval(interval);
   }, []);
 
@@ -44,39 +45,40 @@ export default function ApiStatusPage() {
     setDbInitializing(false);
   };
 
-  // /api/semrush/token returns { oldApi, richApi, mode }. Post-migration
-  // only richApi is meaningful — oldApi always reports no_token.
-  const richApi = apiStatus?.richApi || {};
+  const gbp = apiStatus?.gbp || {};
 
   const STATE_DISPLAY = {
     healthy: { label: "Healthy", color: "#34d399" },
     failing: { label: "Failing", color: "#f87171" },
-    untested: { label: "Not Tested", color: "#93c5fd" },
-    no_token: { label: "Not Set", color: "#fbbf24" },
-    no_key: { label: "Not Set", color: "#fbbf24" },
+    untested: { label: "Connected", color: "#93c5fd" },
+    not_connected: { label: "Not Connected", color: "#fbbf24" },
+    no_credentials: { label: "Not Configured", color: "#fbbf24" },
   };
-  const richDisplay = STATE_DISPLAY[richApi.state] || { label: apiStatus ? "—" : "Checking…", color: "#666" };
+  const gbpDisplay = STATE_DISPLAY[gbp.state] || { label: apiStatus ? "—" : "Checking…", color: "#666" };
 
   const fmtTime = (ts) => (ts ? new Date(ts).toLocaleString() : null);
 
-  const richDetail = !apiStatus
+  const gbpDetail = !apiStatus
     ? "Checking connection…"
-    : richApi.state === "healthy"
-    ? richApi.lastSuccessAt
-      ? `Last success: ${fmtTime(richApi.lastSuccessAt)}`
-      : "Semrush API responding"
-    : richApi.state === "failing"
-    ? richApi.lastErrorMessage || "Last call failed"
-    : richApi.state === "untested"
-    ? "API key set — no calls made yet this session"
-    : "Set SEMRUSH_API_KEY in .env.local";
+    : gbp.state === "healthy"
+    ? gbp.lastSuccessAt ? `Last success: ${fmtTime(gbp.lastSuccessAt)}` : "Google Business Profile responding"
+    : gbp.state === "failing"
+    ? gbp.lastErrorMessage || "Last call failed"
+    : gbp.state === "untested"
+    ? "Token present — no calls made yet this session"
+    : gbp.state === "not_connected"
+    ? "Credentials set; an admin must click Connect Google"
+    : "Set GOOGLE_BP_CLIENT_ID / GOOGLE_BP_CLIENT_SECRET";
 
   const endpoints = [
-    { method: "GET", path: "/local/v1/locations", rate: "50 per page", desc: "List all locations (offset/limit)", status: "ok" },
-    { method: "GET", path: "/local/v1/locations/:location_id", rate: "—", desc: "Get a single location by ID", status: "ok" },
-    { method: "PATCH", path: "/local/v1/locations/:location_id", rate: "—", desc: "Update a location (fields via update_mask)", status: "ok" },
-    { method: "POST", path: "/local/v1/locations/:location_id/images", rate: "—", desc: "Upload a listing photo", status: "ok" },
-    { method: "GET", path: "/local/v1/categories", rate: "24h cache", desc: "Category catalog for the picker", status: "ok" },
+    { method: "GET", api: "Account Management v1", path: "/accounts", desc: "Business Profile accounts the connected user manages" },
+    { method: "GET", api: "Business Information v1", path: "/accounts/{a}/locations", desc: "List locations (100 per page, readMask) — feeds the cache" },
+    { method: "GET", api: "Business Information v1", path: "/locations/{id}", desc: "One location with readMask" },
+    { method: "PATCH", api: "Business Information v1", path: "/locations/{id}?updateMask=", desc: "Edit hours, phone, website, status, categories, description" },
+    { method: "GET", api: "Business Information v1", path: "/categories?filter=displayName=", desc: "Category search for the pickers" },
+    { method: "POST", api: "My Business v4", path: "/accounts/{a}/locations/{l}/media", desc: "Bulk photo push" },
+    { method: "POST", api: "My Business v4", path: "/accounts/{a}/locations/{l}/localPosts", desc: "Bulk posts and offers" },
+    { method: "GET", api: "My Business v4", path: "/accounts/{a}/locations/{l}/reviews", desc: "Review sync" },
   ];
 
   const methodColors = { GET: "#34d399", PUT: "#fbbf24", PATCH: "#fbbf24", POST: "#93c5fd", DELETE: "#f87171" };
@@ -86,22 +88,21 @@ export default function ApiStatusPage() {
       <div className="mb-6">
         <h2 className="text-lg font-bold text-white">API Connection Status</h2>
         <p className="text-xs mt-0.5" style={{ color: "#666" }}>
-          Semrush Listing Management API health and architecture overview
+          Google Business Profile connection health and architecture overview
         </p>
       </div>
 
       {/* Status cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
         {[
-          { label: "Semrush API", value: richDisplay.label, detail: richDetail, color: richDisplay.color },
+          { label: "Google Business Profile", value: gbpDisplay.label, detail: gbpDetail, color: gbpDisplay.color },
           { label: "Last Check", value: lastPing, detail: "Polled every 60 seconds", color: apiStatus ? "#34d399" : "#f87171" },
+          { label: "Token", value: gbp.hasToken ? (gbp.isExpired ? "Refreshing" : "Present") : "None", detail: gbp.expiresAt ? `Access token expires ${fmtTime(gbp.expiresAt)}` : "Refresh token persisted in Postgres", color: gbp.hasToken ? "#34d399" : "#fbbf24" },
           { label: "Database", value: dbStatus?.hasPostgres ? "Postgres" : "Memory", detail: dbStatus?.hasPostgres ? "Vercel Postgres connected" : "In-memory (resets on cold start)", color: dbStatus?.hasPostgres ? "#34d399" : "#fbbf24" },
         ].map((card) => (
           <div key={card.label} className="p-4 rounded-lg" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
             <div className="flex justify-between items-center mb-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "#666" }}>
-                {card.label}
-              </span>
+              <span className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "#666" }}>{card.label}</span>
               <span className="w-2 h-2 rounded-full pulse-dot" style={{ background: card.color }} />
             </div>
             <div className="text-xl font-bold text-white">{card.value}</div>
@@ -110,13 +111,31 @@ export default function ApiStatusPage() {
         ))}
       </div>
 
-      {/* Database section — admin/manager only (storage internals + the
-          Initialize/Reset Database control aren't relevant to editors/viewers) */}
+      {/* Connection section */}
+      {(gbp.state === "not_connected" || gbp.state === "failing") && (
+        <div className="rounded-xl p-5 mb-6" style={{ background: "#2d1b0020", border: "1px solid #5c3a0040" }}>
+          <h3 className="text-xs font-bold uppercase tracking-wider mb-2" style={{ color: "#fbbf24" }}>
+            {gbp.state === "not_connected" ? "Google account not connected" : "Google calls are failing"}
+          </h3>
+          <p className="text-xs mb-3" style={{ color: "#aaa" }}>
+            {gbp.state === "not_connected"
+              ? "The app has Google credentials but no admin has signed in yet. One admin with Manager access to every Business Profile account connects once; the refresh token is stored in Postgres."
+              : `Most recent error: ${gbp.lastErrorMessage || "unknown"}. If the token was revoked, reconnect below.`}
+          </p>
+          {isAdmin ? (
+            <a href="/api/auth/google-bp/start" className="inline-block px-4 py-2 rounded-md text-xs font-semibold text-white" style={{ background: "#0ea5e9", textDecoration: "none" }}>
+              Connect Google
+            </a>
+          ) : (
+            <p className="text-[11px]" style={{ color: "#666" }}>Ask an admin to connect Google from the Admin page.</p>
+          )}
+        </div>
+      )}
+
+      {/* Database section — admin/manager only */}
       {canSeeDbSection && (
       <div className="rounded-xl p-5 mb-6" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
-        <h3 className="text-xs font-bold uppercase tracking-wider mb-4" style={{ color: "#aaa" }}>
-          Database Storage
-        </h3>
+        <h3 className="text-xs font-bold uppercase tracking-wider mb-4" style={{ color: "#aaa" }}>Database Storage</h3>
         {dbStatus?.hasPostgres ? (
           <div className="space-y-3">
             <div className="flex items-center gap-2">
@@ -124,7 +143,7 @@ export default function ApiStatusPage() {
               <span className="text-sm text-white font-semibold">Vercel Postgres connected</span>
             </div>
             <p className="text-xs" style={{ color: "#888" }}>
-              Users and activity log persist across deployments and cold starts.
+              Users, shop numbers, the locations cache, the Google token and every audit log persist across deployments and cold starts.
             </p>
             <button
               onClick={initDb}
@@ -132,11 +151,11 @@ export default function ApiStatusPage() {
               className="px-4 py-2 rounded-md text-xs font-semibold transition-opacity"
               style={{ background: "#1c1c1f", border: "1px solid #2a2a2e", color: "#aaa", opacity: dbInitializing ? 0.6 : 1 }}
             >
-              {dbInitializing ? "Initializing..." : "Initialize / Reset Database"}
+              {dbInitializing ? "Initializing..." : "Initialize / Migrate Database"}
             </button>
             {dbStatus?.initResult && (
               <div className="text-[11px] px-3 py-2 rounded" style={{ background: dbStatus.initResult.initialized ? "#0d281820" : "#2d0a0a20", color: dbStatus.initResult.initialized ? "#34d399" : "#f87171", border: `1px solid ${dbStatus.initResult.initialized ? "#2d5a2d40" : "#5c1a1a40"}` }}>
-                {dbStatus.initResult.initialized ? "Tables created and seed data loaded." : `Error: ${dbStatus.initResult.reason}`}
+                {dbStatus.initResult.initialized ? "Tables created or migrated (idempotent)." : `Error: ${dbStatus.initResult.reason}`}
               </div>
             )}
           </div>
@@ -147,14 +166,14 @@ export default function ApiStatusPage() {
               <span className="text-sm text-white font-semibold">In-memory storage</span>
             </div>
             <p className="text-xs" style={{ color: "#888" }}>
-              Users and activity are stored in memory. They persist across page navigations but reset when the serverless function cold starts.
+              Users, shop numbers and the Google token are stored in memory and reset when the serverless function cold starts. The locations cache is unavailable, so every page load walks Google.
             </p>
             <div className="text-xs leading-relaxed p-3 rounded" style={{ background: "#1a1a1d", border: "1px solid #222", color: "#777" }}>
               <strong style={{ color: "#aaa" }}>To enable persistent storage:</strong>
               <br />1. In Vercel dashboard: Storage → Create Database → Postgres
               <br />2. Link the database to this project
               <br />3. Run <span className="font-mono" style={{ color: "#93c5fd" }}>vercel env pull .env.local</span> to get credentials locally
-              <br />4. Redeploy, then click "Initialize Database" on this page
+              <br />4. Redeploy, then click &quot;Initialize Database&quot; on this page
             </div>
           </div>
         )}
@@ -163,175 +182,46 @@ export default function ApiStatusPage() {
 
       {/* Endpoints */}
       <div className="rounded-xl p-5 mb-6" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
-        <h3 className="text-xs font-bold uppercase tracking-wider mb-4" style={{ color: "#aaa" }}>
-          API Endpoints
-        </h3>
+        <h3 className="text-xs font-bold uppercase tracking-wider mb-4" style={{ color: "#aaa" }}>Google APIs in use</h3>
         <div className="space-y-2.5">
           {endpoints.map((ep, i) => (
             <div key={i} className="flex items-center gap-3 px-4 py-3 rounded-lg" style={{ background: "#1a1a1d", border: "1px solid #222" }}>
-              <span className="font-mono text-xs font-bold px-2 py-0.5 rounded" style={{ color: methodColors[ep.method], background: methodColors[ep.method] + "15" }}>
-                {ep.method}
-              </span>
+              <span className="font-mono text-xs font-bold px-2 py-0.5 rounded" style={{ color: methodColors[ep.method], background: methodColors[ep.method] + "15" }}>{ep.method}</span>
               <span className="font-mono text-xs flex-1" style={{ color: "#ccc" }}>{ep.path}</span>
-              <span className="text-[11px] font-medium hidden sm:block" style={{ color: "#666" }}>{ep.desc}</span>
-              <span className="text-[11px] font-mono" style={{ color: "#555" }}>{ep.rate}</span>
-              <span className="w-2 h-2 rounded-full" style={{ background: "#34d399" }} />
+              <span className="text-[11px] hidden md:block" style={{ color: "#666" }}>{ep.desc}</span>
+              <span className="text-[10px] font-mono hidden sm:block" style={{ color: "#555" }}>{ep.api}</span>
             </div>
           ))}
         </div>
         <div className="mt-3 text-[11px]" style={{ color: "#555" }}>
-          Listing Management API requests do not consume API units — included with Local Pro/Business plan.
+          Quotas: about 300 requests per minute per project and 10 edits per minute per profile. Bulk routes space calls 250 ms apart and stop at a 60 s budget per request, handing the rest back to the browser to continue.
         </div>
       </div>
 
-      {/* Architecture diagram */}
+      {/* Architecture */}
       <div className="rounded-xl p-5 mb-6" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
-        <h3 className="text-xs font-bold uppercase tracking-wider mb-4" style={{ color: "#aaa" }}>
-          System Architecture
-        </h3>
+        <h3 className="text-xs font-bold uppercase tracking-wider mb-4" style={{ color: "#aaa" }}>System Architecture</h3>
         <div className="font-mono text-xs leading-loose" style={{ color: "#888" }}>
-          <div className="grid grid-cols-1 gap-4">
-            {/* Flow visualization */}
-            <div className="p-5 rounded-lg space-y-5" style={{ background: "#111113", border: "1px solid #1e1e22" }}>
-              {/* Team layer */}
-              <div className="flex items-center gap-3">
-                <div className="px-3 py-2 rounded-md text-center" style={{ background: "#f472b620", border: "1px solid #f472b640", color: "#f472b6", minWidth: "140px" }}>
-                  <div className="text-[10px] uppercase tracking-wider font-bold mb-0.5">Team Members</div>
-                  <div className="text-[10px] font-normal" style={{ color: "#f472b6aa" }}>Unlimited users</div>
+          <div className="p-5 rounded-lg space-y-5" style={{ background: "#111113", border: "1px solid #1e1e22" }}>
+            {[
+              { title: "Team Members", sub: "Unlimited users", note: "Browser / JWT cookie", color: "#f472b6" },
+              { title: "This App", sub: "Next.js on Vercel", note: "Roles, brand scoping, audit log", color: "#6ee7b7" },
+              { title: "Vercel Postgres", sub: "Cache + shop map + tokens", note: "lm_locations refreshed every 2h", color: "#93c5fd" },
+              { title: "One Google token", sub: "OAuth, business.manage", note: "Server-side only; refresh token persisted", color: "#fbbf24" },
+              { title: "Google Business Profile", sub: "Business Information · My Business v4", note: "→ Google Search & Maps", color: "#f97316" },
+            ].map((row, idx, arr) => (
+              <div key={row.title}>
+                <div className="flex items-center gap-3">
+                  <div className="px-3 py-2 rounded-md text-center" style={{ background: row.color + "20", border: `1px solid ${row.color}40`, color: row.color, minWidth: "180px" }}>
+                    <div className="text-[10px] uppercase tracking-wider font-bold mb-0.5">{row.title}</div>
+                    <div className="text-[10px] font-normal" style={{ color: row.color + "aa" }}>{row.sub}</div>
+                  </div>
+                  <div className="flex-1 border-t border-dashed" style={{ borderColor: "#333" }} />
+                  <span className="text-[10px]" style={{ color: "#555" }}>{row.note}</span>
                 </div>
-                <div className="flex-1 border-t border-dashed" style={{ borderColor: "#333" }} />
-                <span className="text-[10px]" style={{ color: "#555" }}>Browser / Auth</span>
+                {idx < arr.length - 1 && <div className="flex justify-center mt-5"><span style={{ color: "#555" }}>↓</span></div>}
               </div>
-
-              <div className="flex justify-center">
-                <span style={{ color: "#555" }}>↓</span>
-              </div>
-
-              {/* Auth layer */}
-              <div className="flex items-center gap-3">
-                <div className="px-3 py-2 rounded-md text-center" style={{ background: "#a78bfa20", border: "1px solid #a78bfa40", color: "#a78bfa", minWidth: "140px" }}>
-                  <div className="text-[10px] uppercase tracking-wider font-bold mb-0.5">Auth Provider</div>
-                  <div className="text-[10px] font-normal" style={{ color: "#a78bfaaa" }}>SSO / OAuth / JWT</div>
-                </div>
-                <div className="flex-1 border-t border-dashed" style={{ borderColor: "#333" }} />
-                <span className="text-[10px]" style={{ color: "#555" }}>Role-based access</span>
-              </div>
-
-              <div className="flex justify-center">
-                <span style={{ color: "#555" }}>↓</span>
-              </div>
-
-              {/* App layer */}
-              <div className="flex items-center gap-3">
-                <div className="px-3 py-2 rounded-md text-center" style={{ background: "#6ee7b720", border: "1px solid #6ee7b740", color: "#6ee7b7", minWidth: "140px" }}>
-                  <div className="text-[10px] uppercase tracking-wider font-bold mb-0.5">This App</div>
-                  <div className="text-[10px] font-normal" style={{ color: "#6ee7b7aa" }}>Next.js on Vercel</div>
-                </div>
-                <div className="flex-1 border-t border-dashed" style={{ borderColor: "#333" }} />
-                <span className="text-[10px]" style={{ color: "#555" }}>API routes proxy requests</span>
-              </div>
-
-              <div className="flex justify-center">
-                <span style={{ color: "#555" }}>↓</span>
-              </div>
-
-              {/* Database layer */}
-              <div className="flex items-center gap-3">
-                <div className="px-3 py-2 rounded-md text-center" style={{ background: "#93c5fd20", border: "1px solid #93c5fd40", color: "#93c5fd", minWidth: "140px" }}>
-                  <div className="text-[10px] uppercase tracking-wider font-bold mb-0.5">Vercel Postgres</div>
-                  <div className="text-[10px] font-normal" style={{ color: "#93c5fdaa" }}>Users + Activity Log</div>
-                </div>
-                <div className="flex-1 border-t border-dashed" style={{ borderColor: "#333" }} />
-                <span className="text-[10px]" style={{ color: "#555" }}>Persistent storage</span>
-              </div>
-
-              <div className="flex justify-center">
-                <span style={{ color: "#555" }}>↓</span>
-              </div>
-
-              {/* Credentials layer — single API key */}
-              <div className="flex items-center gap-3">
-                <div className="px-3 py-2 rounded-md text-center" style={{ background: "#6ee7b720", border: "1px solid #6ee7b740", color: "#6ee7b7", minWidth: "140px" }}>
-                  <div className="text-[10px] uppercase tracking-wider font-bold mb-0.5">Apikey</div>
-                  <div className="text-[10px] font-normal" style={{ color: "#6ee7b7aa" }}>SEMRUSH_API_KEY · never rotates</div>
-                </div>
-                <div className="flex-1 border-t border-dashed" style={{ borderColor: "#333" }} />
-                <span className="text-[10px]" style={{ color: "#555" }}>Server-side only</span>
-              </div>
-
-              <div className="flex justify-center">
-                <span style={{ color: "#555" }}>↓</span>
-              </div>
-
-              {/* Semrush layer — v4/local API only */}
-              <div className="flex items-center gap-3">
-                <div className="px-3 py-2 rounded-md text-center" style={{ background: "#f9731620", border: "1px solid #f9731640", color: "#f97316", minWidth: "140px" }}>
-                  <div className="text-[10px] uppercase tracking-wider font-bold mb-0.5">v4/local API</div>
-                  <div className="text-[10px] font-normal" style={{ color: "#f97316aa" }}>CRUD + rich fields + images</div>
-                </div>
-                <div className="flex-1 border-t border-dashed" style={{ borderColor: "#333" }} />
-                <span className="text-[10px]" style={{ color: "#555" }}>→ 70+ directories</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Cost comparison */}
-      <div className="rounded-xl p-5" style={{ background: "#151517", border: "1px solid #1e1e22" }}>
-        <h3 className="text-xs font-bold uppercase tracking-wider mb-4" style={{ color: "#aaa" }}>
-          Cost Comparison — Per-Seat vs. API Bridge
-        </h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div className="p-4 rounded-lg" style={{ background: "#2d0a0a30", border: "1px solid #5c1a1a40" }}>
-            <div className="text-xs font-bold mb-2" style={{ color: "#f87171" }}>Direct Semrush Seats</div>
-            <div className="space-y-1.5 text-xs" style={{ color: "#999" }}>
-              <div className="flex justify-between">
-                <span>5 users × Semrush seat cost</span>
-                <span style={{ color: "#f87171" }}>$$$$</span>
-              </div>
-              <div className="flex justify-between">
-                <span>No audit trail</span>
-                <span style={{ color: "#f87171" }}>✗</span>
-              </div>
-              <div className="flex justify-between">
-                <span>No brand-level permissions</span>
-                <span style={{ color: "#f87171" }}>✗</span>
-              </div>
-              <div className="flex justify-between">
-                <span>No bulk automation</span>
-                <span style={{ color: "#f87171" }}>✗</span>
-              </div>
-            </div>
-          </div>
-          <div className="p-4 rounded-lg" style={{ background: "#0d281830", border: "1px solid #2d5a2d40" }}>
-            <div className="text-xs font-bold mb-2" style={{ color: "#34d399" }}>API Bridge (This App)</div>
-            <div className="space-y-1.5 text-xs" style={{ color: "#999" }}>
-              <div className="flex justify-between">
-                <span>1 Local Pro plan + Vercel free tier</span>
-                <span style={{ color: "#34d399" }}>$</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Full audit trail with user attribution</span>
-                <span style={{ color: "#34d399" }}>✓</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Brand-level role permissions</span>
-                <span style={{ color: "#34d399" }}>✓</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Bulk updates across hundreds of locations</span>
-                <span style={{ color: "#34d399" }}>✓</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Persistent Postgres storage</span>
-                <span style={{ color: "#34d399" }}>✓</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Directory sync error monitoring</span>
-                <span style={{ color: "#34d399" }}>✓</span>
-              </div>
-            </div>
+            ))}
           </div>
         </div>
       </div>

@@ -47,13 +47,13 @@ export default function ShopsPage() {
 
   useEffect(() => {
     fetchShops();
-    fetch("/api/semrush/locations")
+    fetch("/api/locations")
       .then((r) => r.json())
       .then((d) => setLocations(d.locations || []))
       .catch(() => {});
   }, []);
 
-  // Semrush locations with no shop number, minus any assigned this session.
+  // Google profiles with no shop number, minus any assigned this session.
   const missingLocations = locations.filter((l) => !l.shopId && !assignedIds.has(l.id));
   const missingByBrand = missingLocations.reduce((acc, l) => {
     acc[l.brand] = (acc[l.brand] || 0) + 1;
@@ -76,7 +76,8 @@ export default function ShopsPage() {
         body: JSON.stringify({
           action: "assign",
           shopId,
-          semrushLocationId: loc.id,
+          gbpLocationId: loc.gbpName || `locations/${loc.id}`,
+          gbpAccountId: loc.accountName || null,
           brand: loc.brand,
           streetAddress: loc.address,
           city: loc.city,
@@ -101,13 +102,16 @@ export default function ShopsPage() {
     setAssignBusy(null);
   };
 
-  // The auto-matcher on the server reads six fields per location. Sending
+  // The auto-matcher on the server reads a handful of fields per location. Sending
   // the full location objects (~2 KB each, thousands of shops) blows past
   // Vercel's 4.5 MB request-body limit, which answers with an HTML error
   // page and shows up in the browser as "JSON.parse: unexpected character".
   const trimForMatching = (locs) =>
     (locs || []).map((l) => ({
       id: l.id,
+      gbpName: l.gbpName,
+      accountName: l.accountName,
+      storeCode: l.storeCode,
       website: l.website,
       websiteRaw: l.websiteRaw,
       phone: l.phone,
@@ -141,7 +145,7 @@ export default function ShopsPage() {
       const csvData = await file.text();
 
       // Get current locations for auto-matching
-      const locRes = await fetch("/api/semrush/locations");
+      const locRes = await fetch("/api/locations");
       const locData = await locRes.json();
 
       const res = await fetch("/api/shops", {
@@ -157,7 +161,7 @@ export default function ShopsPage() {
       const result = await readJson(res);
       if (res.ok) {
         setImportResult(result);
-        showToast(`Imported ${result.imported} shop numbers, matched ${result.matched} to Semrush locations`);
+        showToast(`Imported ${result.imported} shop numbers, matched ${result.matched} to Google profiles`);
         fetchShops();
       } else {
         showToast(result.error || "Import failed", true);
@@ -179,7 +183,7 @@ export default function ShopsPage() {
   const handleReMatch = async () => {
     setMatching(true);
     try {
-      const locRes = await fetch("/api/semrush/locations");
+      const locRes = await fetch("/api/locations");
       const locData = await locRes.json();
 
       const res = await fetch("/api/shops", {
@@ -206,7 +210,7 @@ export default function ShopsPage() {
 
   // Export currently-filtered shops to a CSV the admin can open in Excel /
   // diff against their master Driven Brands shop list to find shops that
-  // aren't in Semrush yet. Respects the active brand/matched/search filters
+  // have no Google Business Profile match yet. Respects the active brand/matched/search filters
   // so the export targets whatever the user is currently looking at.
   const handleExport = () => {
     if (filteredShops.length === 0) {
@@ -234,8 +238,8 @@ export default function ShopsPage() {
       "Phone",
       "Website",
       "Status",
-      "Semrush Location ID",
-      "Semrush New ID",
+      "GBP Location",
+      "GBP Account",
       "Matched At",
     ];
 
@@ -250,10 +254,10 @@ export default function ShopsPage() {
       s.country || "",
       s.phone || "",
       s.website || "",
-      s.semrush_location_id ? "Linked" : "Unmatched",
-      s.semrush_location_id || "",
-      s.semrush_new_id || "",
-      s.matched_at || "",
+      s.gbp_location_id ? "Linked" : "Unmatched",
+      s.gbp_location_id || "",
+      s.gbp_account_id || "",
+      s.gbp_matched_at || "",
     ]);
 
     const csv = [
@@ -287,8 +291,8 @@ export default function ShopsPage() {
   // Filter and search
   const filteredShops = shops.filter((s) => {
     if (brandFilter !== "all" && s.brand !== brandFilter) return false;
-    if (filter === "matched" && !s.semrush_location_id) return false;
-    if (filter === "unmatched" && s.semrush_location_id) return false;
+    if (filter === "matched" && !s.gbp_location_id) return false;
+    if (filter === "unmatched" && s.gbp_location_id) return false;
     if (searchTerm) {
       const term = searchTerm.toLowerCase();
       return (
@@ -306,7 +310,7 @@ export default function ShopsPage() {
   const brandSummary = shops.reduce((acc, s) => {
     if (!acc[s.brand]) acc[s.brand] = { total: 0, matched: 0 };
     acc[s.brand].total++;
-    if (s.semrush_location_id) acc[s.brand].matched++;
+    if (s.gbp_location_id) acc[s.brand].matched++;
     return acc;
   }, {});
 
@@ -339,7 +343,7 @@ export default function ShopsPage() {
       <div className="flex flex-wrap justify-between items-center gap-3 mb-5">
         <div>
           <h2 className="text-lg font-bold text-white">Shop Numbers</h2>
-          <p className="text-xs mt-0.5" style={{ color: "#666" }}>Import and match shop IDs to Semrush locations</p>
+          <p className="text-xs mt-0.5" style={{ color: "#666" }}>Import and match shop IDs to Google Business Profiles</p>
         </div>
         <div className="flex gap-2">
           {stats.total > 0 && (
@@ -369,7 +373,7 @@ export default function ShopsPage() {
         {(() => {
           const filteredForStats = brandFilter === "all" ? shops : shops.filter((s) => s.brand === brandFilter);
           const fTotal = filteredForStats.length;
-          const fMatched = filteredForStats.filter((s) => s.semrush_location_id).length;
+          const fMatched = filteredForStats.filter((s) => s.gbp_location_id).length;
           const fUnmatched = fTotal - fMatched;
           const brandLabel = brandFilter !== "all" ? ` (${getBrandConfig(brandFilter).name})` : "";
           return [
@@ -408,7 +412,7 @@ export default function ShopsPage() {
         {importing ? (
           <div>
             <div className="text-lg mb-2" style={{ color: "#93c5fd" }}>Importing...</div>
-            <p className="text-xs" style={{ color: "#666" }}>Parsing CSV, importing to database, and auto-matching to Semrush locations</p>
+            <p className="text-xs" style={{ color: "#666" }}>Parsing CSV, importing to database, and auto-matching to Google Business Profiles</p>
           </div>
         ) : (
           <div>
@@ -511,7 +515,7 @@ export default function ShopsPage() {
             Locations Missing a Shop Number ({missingLocations.length})
           </h4>
           <p className="text-[11px] mb-3" style={{ color: "#666" }}>
-            These Semrush locations have no shop number. Type the Driven Brands shop number and Save to link it — this creates the record and matches it in one step.
+            These Google Business Profiles have no shop number. Type the Driven Brands shop number and Save to link it — this creates the record and matches it in one step.
           </p>
 
           {/* Brand filter */}
@@ -667,7 +671,7 @@ export default function ShopsPage() {
                   {/* Rows */}
                   {pagedShops.map((shop, i) => {
                     const config = getBrandConfig(shop.brand);
-                    const isMatched = !!shop.semrush_location_id;
+                    const isMatched = !!shop.gbp_location_id;
                     return (
                       <div key={shop.shop_id} className="hidden sm:grid items-center px-4 py-2.5" style={{ gridTemplateColumns: "80px 100px 1.2fr 0.8fr 0.6fr 0.6fr 60px", borderBottom: i < pagedShops.length - 1 ? "1px solid #1a1a1d" : "none", background: i % 2 === 0 ? "#151517" : "#131315" }}>
                         <span className="text-xs font-mono font-semibold" style={{ color: "#93c5fd" }}>{shop.shop_id}</span>
@@ -760,9 +764,9 @@ export default function ShopsPage() {
         <h4 className="text-xs font-bold mb-2" style={{ color: "#aaa" }}>How It Works</h4>
         <div className="text-xs leading-relaxed space-y-1.5" style={{ color: "#777" }}>
           <p>1. Upload your CSV with Shop ID, Brand Name, Street Address, City, Phone, and Website columns.</p>
-          <p>2. The system imports all records and auto-matches them to Semrush locations using three strategies: shop ID found in the location's URL (strongest), phone number match, or street address + city match.</p>
+          <p>2. The system imports all records and auto-matches them to Google Business Profiles using four strategies: the profile's store code equals the shop ID (strongest), shop ID found in the website URL, phone number match, or street address + city match.</p>
           <p>3. Matched shop numbers appear as a blue badge in the location table and edit modal. You can search by shop ID from the main dashboard.</p>
-          <p>4. Use "Re-Match All" after adding new locations in Semrush to pick up any previously unmatched shops.</p>
+          <p>4. Use "Re-Match All" after new profiles appear on Google (and after "Refresh now" on the Locations page) to pick up any previously unmatched shops. The Admin page&apos;s "Sync GBP mappings" does the same directly against Google and also fills in the account id.</p>
           <p>5. Re-importing the same CSV updates existing records without creating duplicates (matched by Shop ID).</p>
         </div>
       </div>
